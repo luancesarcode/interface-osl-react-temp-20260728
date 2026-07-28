@@ -1,0 +1,45 @@
+{
+  "name": "interface-osl-react",
+  "version": "1.0.0",
+  "description": "Interface desktop do OSLMeter3001A para demonstração dos fluxos de leitura OSL",
+  "author": "RADinstruments Ltda",
+  "main": "dist-electron/main/index.js",
+  "scripts": {
+    "dev": "concurrently -k \"npm run dev:renderer\" \"wait-on http://localhost:5173 && npm run dev:electron\"",
+    "dev:renderer": "vite",
+    "dev:backend": "cross-env PYTHONPATH=backend/src python -u -m osl_backend --data-dir .runtime --mode demo",
+    "dev:electron": "npm run build:electron && cross-env NODE_ENV=development electron .",
+    "build:electron": "tsup src/main/index.ts src/preload/index.ts --out-dir dist-electron --format cjs --external electron",
+    "build:backend": "powershell -ExecutionPolicy Bypass -File scripts/build-backend.ps1",
+    "build": "npm run build:backend && npm run build:electron && vite build && electron-builder --config electron-builder.yml",
+    "build:renderer": "vite build",
+    "preview": "vite preview",
+    "lint": "tsc --noEmit",
+    "test:backend": "cross-env PYTHONPATH=backend/src python -m unittest discover -s backend/tests -v",
+    "test:simulator": "python simulacao/simulador_osl.py --self-test",
+    "test": "npm run lint && npm run test:backend && npm run test:simulator"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.1.0",
+    "@types/react": "^19.1.0",
+    "@types/react-dom": "^19.1.0",
+    "@vitejs/plugin-react": "^4.4.1",
+    "concurrently": "^9.1.2",
+    "cross-env": "^10.1.0",
+    "electron": "^35.1.0",
+    "electron-builder": "^25.1.8",
+    "tailwindcss": "^4.1.0",
+    "tsup": "^8.5.1",
+    "typescript": "^5.8.3",
+    "vite": "^6.3.0",
+    "wait-on": "^9.1.0"
+  },
+  "dependencies": {
+    "clsx": "^2.1.1",
+    "lucide-react": "^1.26.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "react-router-dom": "^7.18.1",
+    "tailwind-merge": "^3.6.0"
+  }
+}

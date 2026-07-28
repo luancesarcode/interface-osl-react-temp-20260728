@@ -1,0 +1,34 @@
+node_modules/
+dist/
+dist-electron/
+release/
+backend/build/
+backend/dist/
+.runtime/
+__pycache__/
+*.pyc
+*.log
+.DS_Store
+
+# Dependencias, ambientes e artefatos gerados em subprojetos
+**/node_modules/
+**/.venv/
+**/venv/
+**/__pycache__/
+**/dist/
+**/build/
+
+# Artefatos locais e binários grandes (não publicar no repositório)
+**/*.sqlite3
+**/*.sqlite3-*
+**/*.sqlite
+**/*.sqlite-*
+**/*.db
+**/*.msi
+**/*.exe
+**/*.mp4
+
+# Saídas de validação/compilação locais
+**/bench_output/
+**/_validacao/
+**/build-serial-compat/

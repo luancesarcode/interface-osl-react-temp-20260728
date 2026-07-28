@@ -1,0 +1,90 @@
+/*
+ * Design tokens — OSLMeter3001A
+ * Temas claro e escuro via [data-theme]. Os valores seguem AGENTE.md §8.
+ */
+:root {
+  color-scheme: light;
+
+  --canvas: #e9eef6;
+  --glass: #f7f9fc;
+  --glass-strong: #ffffff;
+  --solid: #ffffff;
+  --solid-subtle: #f2f5f9;
+  --stroke: rgb(255 255 255 / 78%);
+  --stroke-subtle: rgb(31 41 55 / 12%);
+  --text: #152033;
+  --text-muted: #55637a;
+
+  --accent: #0a84ff;
+  --accent-strong: #005fce;
+  --accent-contrast: #ffffff;
+  --accent-soft: rgb(10 132 255 / 12%);
+
+  --success: #177245;
+  --success-strong: #1f9d61;
+  --success-soft: rgb(31 157 97 / 13%);
+  --warning: #8a5a00;
+  --warning-strong: #d98200;
+  --warning-soft: rgb(217 130 0 / 14%);
+  --danger: #c92a30;
+  --danger-strong: #e5484d;
+  --danger-soft: rgb(229 72 77 / 12%);
+  --info: #0e6d8a;
+  --info-strong: #168aad;
+  --info-soft: rgb(22 138 173 / 13%);
+
+  --shadow-glass: none;
+  --shadow-lift: none;
+  --shadow-overlay: none;
+
+  --focus-ring: rgb(10 132 255 / 55%);
+
+  /* Console técnico (sempre escuro, nos dois temas) */
+  --console-bg: #0c1320;
+  --console-border: rgb(255 255 255 / 9%);
+  --console-text: #d7e2f0;
+  --console-rx: #7dd3a8;
+  --console-tx: #8ab8ff;
+  --console-warn: #f5b942;
+  --console-error: #ff7a7d;
+
+}
+
+[data-theme='dark'] {
+  color-scheme: dark;
+
+  --canvas: #0b111a;
+  --glass: #151d29;
+  --glass-strong: #182231;
+  --solid: #151d29;
+  --solid-subtle: #1a2331;
+  --stroke: rgb(255 255 255 / 15%);
+  --stroke-subtle: rgb(255 255 255 / 8%);
+  --text: #f4f7fb;
+  --text-muted: #a2aec0;
+
+  --accent: #3b9dff;
+  --accent-strong: #2f8fff;
+  --accent-contrast: #06131f;
+  --accent-soft: rgb(59 157 255 / 16%);
+
+  --success: #5ac995;
+  --success-strong: #4cc38a;
+  --success-soft: rgb(76 195 138 / 15%);
+  --warning: #f0b449;
+  --warning-strong: #f5b942;
+  --warning-soft: rgb(245 185 66 / 15%);
+  --danger: #ff7177;
+  --danger-strong: #ff6369;
+  --danger-soft: rgb(255 99 105 / 15%);
+  --info: #56c2e4;
+  --info-strong: #4cc2e6;
+  --info-soft: rgb(76 194 230 / 15%);
+
+  --shadow-glass: none;
+  --shadow-lift: none;
+  --shadow-overlay: none;
+
+  --focus-ring: rgb(59 157 255 / 60%);
+
+}

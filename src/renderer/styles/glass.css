@@ -1,0 +1,32 @@
+/* Superfícies sólidas em três níveis, sem desfoque de fundo. */
+
+@utility surface-glass {
+  background: var(--glass);
+  border: 1px solid var(--stroke);
+  box-shadow: var(--shadow-glass);
+  border-radius: 22px;
+}
+
+@utility surface-glass-strong {
+  background: var(--glass-strong);
+  border: 1px solid var(--stroke);
+  box-shadow: var(--shadow-overlay);
+  border-radius: 22px;
+}
+
+@utility surface-solid {
+  background: var(--solid);
+  border: 1px solid var(--stroke-subtle);
+  box-shadow: var(--shadow-lift);
+  border-radius: 16px;
+}
+
+@utility surface-solid-flat {
+  background: var(--solid);
+  border: 1px solid var(--stroke-subtle);
+  border-radius: 12px;
+}
+
+@utility hairline {
+  border: 1px solid var(--stroke-subtle);
+}

@@ -1,0 +1,24 @@
+appId: com.interface.osl-react
+productName: OSLMeter3001A
+directories:
+  buildResources: build
+  output: release
+files:
+  - dist/**/*
+  - dist-electron/**/*
+extraResources:
+  - from: backend/dist/osl-backend
+    to: backend
+    filter:
+      - "**/*"
+win:
+  # Protótipo local sem certificado: evita ferramentas de assinatura e
+  # mantém o empacotamento compatível com ambientes sem privilégio de symlink.
+  signAndEditExecutable: false
+  target:
+    - nsis
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  artifactName: ${productName}-Setup-${version}.${ext}

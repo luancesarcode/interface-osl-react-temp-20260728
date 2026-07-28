@@ -1,0 +1,431 @@
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+import random
+import re
+import threading
+from typing import Callable
+
+from .protocol import build_reader_frame
+
+
+@dataclass(frozen=True)
+class Scenario:
+    name: str
+    hp10_counts: int = 2250
+    hp007_counts: int = 2320
+    blank_hp10_counts: int = 1950
+    blank_hp007_counts: int = 1980
+    autotest: str = "success"
+    fault: str | None = None
+    delivery: str = "normal"
+    speed: float = 0.12
+    jitter_ms: int = 0
+
+
+SCENARIOS: dict[str, Scenario] = {
+    "normal": Scenario("normal", speed=0.35),
+    "normal_rapido": Scenario("normal_rapido", speed=0.06),
+    "precisa_zerar": Scenario(
+        "precisa_zerar",
+        hp10_counts=12845,
+        hp007_counts=13910,
+        speed=0.1,
+    ),
+    "somente_zeramento": Scenario(
+        "somente_zeramento",
+        hp10_counts=9000,
+        hp007_counts=9500,
+        speed=0.1,
+    ),
+    "barcode_desconhecido": Scenario("barcode_desconhecido", fault="barcode", speed=0.1),
+    "autoteste_alerta": Scenario("autoteste_alerta", autotest="warning", speed=0.1),
+    "autoteste_falha": Scenario("autoteste_falha", autotest="failure", speed=0.1),
+    "falha_mecanica": Scenario("falha_mecanica", fault="mechanical", speed=0.1),
+    "timeout_hp10": Scenario("timeout_hp10", fault="timeout_hp10", speed=0.1),
+    "timeout_hp007": Scenario("timeout_hp007", fault="timeout_hp007", speed=0.1),
+    "desconexao_durante_ciclo": Scenario(
+        "desconexao_durante_ciclo",
+        fault="disconnect",
+        speed=0.1,
+    ),
+    "frames_fragmentados": Scenario("frames_fragmentados", delivery="fragmented", speed=0.08),
+    "frames_concatenados": Scenario("frames_concatenados", delivery="concatenated", speed=0.08),
+    "frame_corrompido": Scenario("frame_corrompido", delivery="corrupted", speed=0.1),
+    "frame_duplicado": Scenario("frame_duplicado", delivery="duplicate", speed=0.08),
+    "frame_perdido": Scenario("frame_perdido", delivery="drop", speed=0.08),
+    "frame_desconhecido": Scenario("frame_desconhecido", delivery="unknown", speed=0.08),
+    "ruido_serial": Scenario("ruido_serial", delivery="noise", speed=0.08),
+    "atraso_jitter": Scenario("atraso_jitter", speed=0.25, jitter_ms=180),
+    "saturacao": Scenario(
+        "saturacao",
+        hp10_counts=999_999_999,
+        hp007_counts=999_999_999,
+        speed=0.08,
+    ),
+}
+
+
+def list_scenarios() -> list[dict[str, object]]:
+    return [
+        {
+            "name": item.name,
+            "fault": item.fault,
+            "delivery": item.delivery,
+            "speed": item.speed,
+        }
+        for item in SCENARIOS.values()
+    ]
+
+
+class SimulatorEngine:
+    """Motor determinístico da leitora, independente de Tkinter e de COM."""
+
+    def __init__(
+        self,
+        on_data: Callable[[bytes], None],
+        on_disconnect: Callable[[str], None] | None = None,
+        *,
+        scenario: str = "normal_rapido",
+        seed: int = 3001,
+    ):
+        if scenario not in SCENARIOS:
+            raise ValueError(f"cenário desconhecido: {scenario}")
+        self.on_data = on_data
+        self.on_disconnect = on_disconnect or (lambda _reason: None)
+        self.scenario = SCENARIOS[scenario]
+        self.random = random.Random(seed)
+        self.reader_id = "3001A01"
+        self.connected = False
+        self.running = False
+        self.waiting_barcode = False
+        self.waiting_erase = False
+        self.generation = 0
+        self.mode = "1"
+        self.gain = 4
+        self.read_time_ms = 3000
+        self.read_power = 4
+        self.erase_time_ms = 5000
+        self.erase_power = 4
+        self._timers: list[threading.Timer] = []
+        self._lock = threading.RLock()
+        self._corruption_sent = False
+        self._fault_delivery_sent = False
+
+    def set_scenario(self, name: str, *, seed: int | None = None) -> None:
+        if name not in SCENARIOS:
+            raise ValueError(f"cenário desconhecido: {name}")
+        with self._lock:
+            self.scenario = SCENARIOS[name]
+            if seed is not None:
+                self.random.seed(seed)
+            self._corruption_sent = False
+            self._fault_delivery_sent = False
+
+    def configure_profile(self, **values: object) -> None:
+        allowed = {
+            "hp10_counts",
+            "hp007_counts",
+            "blank_hp10_counts",
+            "blank_hp007_counts",
+            "speed",
+            "jitter_ms",
+        }
+        unknown = set(values) - allowed
+        if unknown:
+            raise ValueError(f"campos de perfil inválidos: {sorted(unknown)}")
+        self.scenario = replace(self.scenario, **values)
+
+    def connect(self) -> None:
+        with self._lock:
+            self.connected = True
+            self.generation += 1
+        self._schedule(40, lambda: self._emit_many([
+            build_reader_frame("R", self.reader_id),
+            build_reader_frame("I", "0000000"),
+        ]))
+
+    def close(self) -> None:
+        with self._lock:
+            self.connected = False
+            self.running = False
+            self.generation += 1
+            timers, self._timers = self._timers, []
+        for timer in timers:
+            timer.cancel()
+
+    def handle_command(self, raw: str) -> None:
+        if not self.connected or not raw.startswith("#S1%") or not raw.endswith("&"):
+            return
+        body = raw[4:-1]
+        if body.startswith("M"):
+            self._configure(body)
+            return
+        handlers: dict[str, Callable[[], None]] = {
+            "C1001": self._handshake,
+            "C0001": self._start,
+            "C0010": self._stop,
+            "C0011": self._autotest,
+            "C0110": self._confirm_barcode,
+            "C0101": self._reject_barcode,
+            "C1000": self._erase,
+            "C0100": self._eject,
+            "C1010": self._stop,
+            "SC1001": self._technical_read,
+            "SC1010": self._stop,
+            "SC1011": self._technical_erase,
+            "SC1100": lambda: self._emit(build_reader_frame("D", "000001250")),
+        }
+        handler = handlers.get(body)
+        if handler:
+            handler()
+
+    def _schedule(self, delay_ms: int, callback: Callable[[], None]) -> None:
+        generation = self.generation
+        jitter = self.random.randint(0, max(0, self.scenario.jitter_ms))
+        seconds = max(0.001, (delay_ms * self.scenario.speed + jitter) / 1000)
+
+        def guarded() -> None:
+            with self._lock:
+                if not self.connected or generation != self.generation:
+                    return
+            callback()
+
+        timer = threading.Timer(seconds, guarded)
+        timer.daemon = True
+        with self._lock:
+            self._timers.append(timer)
+        timer.start()
+
+    def _emit(self, raw: str) -> None:
+        if not self.connected:
+            return
+        encoded = raw.encode("ascii")
+        delivery = self.scenario.delivery
+        if delivery == "corrupted" and not self._corruption_sent and raw.startswith("#L1%A"):
+            self._corruption_sent = True
+            self.on_data(b"ruido#L1%A12X&")
+            self._schedule(30, lambda: self.on_data(encoded))
+            return
+        if delivery == "duplicate" and not self._fault_delivery_sent and raw.startswith("#L1%A"):
+            self._fault_delivery_sent = True
+            self.on_data(encoded)
+            self.on_data(encoded)
+            return
+        if delivery == "drop" and not self._fault_delivery_sent and raw.startswith("#L1%A"):
+            self._fault_delivery_sent = True
+            return
+        if delivery == "unknown" and not self._fault_delivery_sent and raw.startswith("#L1%A"):
+            self._fault_delivery_sent = True
+            self.on_data(b"#L1%X0000001&")
+            self.on_data(encoded)
+            return
+        if delivery == "noise" and not self._fault_delivery_sent and raw.startswith("#L1%A"):
+            self._fault_delivery_sent = True
+            self.on_data(b"\x00???RUIDO")
+            self.on_data(encoded)
+            return
+        if delivery == "fragmented" and len(encoded) > 5:
+            first = max(2, len(encoded) // 3)
+            second = max(first + 1, (len(encoded) * 2) // 3)
+            self.on_data(encoded[:first])
+            self.on_data(encoded[first:second])
+            self.on_data(encoded[second:])
+            return
+        self.on_data(encoded)
+
+    def _emit_many(self, frames: list[str]) -> None:
+        if self.scenario.delivery == "concatenated":
+            self.on_data("".join(frames).encode("ascii"))
+            return
+        if self.scenario.delivery == "fragmented":
+            payload = "".join(frames).encode("ascii")
+            first = max(2, len(payload) // 3)
+            second = max(first + 1, (len(payload) * 2) // 3)
+            self.on_data(payload[:first])
+            self.on_data(payload[first:second])
+            self.on_data(payload[second:])
+            return
+        for index, raw in enumerate(frames):
+            if index == 0:
+                self._emit(raw)
+            else:
+                self._schedule(index * 15, lambda value=raw: self._emit(value))
+
+    def _state(self, code: str) -> None:
+        self._emit(build_reader_frame("I", code))
+
+    def _configure(self, body: str) -> None:
+        match = re.fullmatch(r"M([12])G(\d)L(\d{5})P(\d)Z(\d{5})Q(\d)", body)
+        if match:
+            self.mode = match.group(1)
+            self.gain = int(match.group(2))
+            self.read_time_ms = int(match.group(3))
+            self.read_power = int(match.group(4))
+            self.erase_time_ms = int(match.group(5))
+            self.erase_power = int(match.group(6))
+        self._schedule(20, lambda: self._emit_many([
+            build_reader_frame("R", self.reader_id),
+            build_reader_frame("L", f"{1240 + self.gain * 10:07d}"),
+            build_reader_frame("E", f"{890 + self.read_power * 5:07d}"),
+            build_reader_frame("F", f"{938 + self.erase_power * 5:07d}"),
+            build_reader_frame("V", "0001039"),
+            build_reader_frame("M", "0000000"),
+        ]))
+
+    def _handshake(self) -> None:
+        self._emit_many([
+            build_reader_frame("R", self.reader_id),
+            build_reader_frame("I", "0000000"),
+        ])
+
+    def _start(self) -> None:
+        if self.running:
+            return
+        self.generation += 1
+        self.running = True
+        self.waiting_barcode = False
+        self.waiting_erase = False
+        if self.scenario.fault == "mechanical":
+            self._schedule(400, lambda: self._state("0001100"))
+            return
+        self._schedule(20, lambda: self._state("0000000"))
+        self._schedule(350, lambda: self._state("0000001"))
+        self._schedule(750, lambda: self._state("0000010"))
+        self._schedule(1150, lambda: self._state("0000011"))
+
+        def barcode() -> None:
+            self.waiting_barcode = True
+            self._state("0000100")
+
+        self._schedule(1500, barcode)
+        if self.scenario.fault == "disconnect":
+            self._schedule(1050, self._disconnect_fault)
+
+    def _confirm_barcode(self) -> None:
+        if not self.running or not self.waiting_barcode:
+            return
+        self.waiting_barcode = False
+        if self.scenario.fault == "barcode":
+            self._schedule(50, self._reject_barcode)
+            return
+        self._schedule(80, self._read_automatic)
+
+    def _read_automatic(self) -> None:
+        if self.scenario.fault == "timeout_hp10":
+            self._schedule(250, lambda: self._state("0010010"))
+            return
+        hp10 = max(0, self.scenario.hp10_counts + self.random.randint(-12, 12))
+        hp007 = max(0, self.scenario.hp007_counts + self.random.randint(-12, 12))
+        self._schedule(120, lambda: self._emit(build_reader_frame("A", f"{hp10:09d}")))
+        self._schedule(260, lambda: self._state("0010000"))
+        if self.scenario.fault == "timeout_hp007":
+            self._schedule(420, lambda: self._state("0010010"))
+            return
+        self._schedule(380, lambda: self._emit(build_reader_frame("B", f"{hp007:09d}")))
+        self._schedule(520, lambda: self._state("0010001"))
+
+        def finished() -> None:
+            self.waiting_erase = True
+            self._state("0000101")
+
+        self._schedule(650, finished)
+
+    def _erase(self) -> None:
+        if not self.running:
+            return
+        self.waiting_erase = False
+        self._state("0000110")
+        self._schedule(500, lambda: self._state("0000111"))
+
+        def reread() -> None:
+            self._emit_many([
+                build_reader_frame("A", f"{self.scenario.blank_hp10_counts:09d}"),
+                build_reader_frame("B", f"{self.scenario.blank_hp007_counts:09d}"),
+            ])
+            self._schedule(180, lambda: self._state("0001000"))
+
+        self._schedule(max(700, min(self.erase_time_ms, 6000)), reread)
+
+    def _eject(self) -> None:
+        if not self.running:
+            return
+        self._state("0001001")
+        self._schedule(500, lambda: self._state("0001010"))
+        self._schedule(800, self._finish)
+
+    def _finish(self) -> None:
+        self.running = False
+        self.waiting_barcode = False
+        self.waiting_erase = False
+        self._state("0001011")
+
+    def _reject_barcode(self) -> None:
+        if not self.running:
+            return
+        self.waiting_barcode = False
+        self._schedule(50, lambda: self._state("0001001"))
+        self._schedule(400, lambda: self._state("0001010"))
+        self._schedule(650, self._finish)
+
+    def _stop(self) -> None:
+        self.generation += 1
+        self.running = False
+        self.waiting_barcode = False
+        self.waiting_erase = False
+        if self.connected:
+            self._schedule(1, lambda: self._state("0001101"))
+
+    def _autotest(self) -> None:
+        values = {
+            "success": (1032, 897, 905, 12087, 0),
+            "warning": (1011, 856, 894, 11432, 0),
+            "failure": (812, 902, 388, 10214, 1),
+        }[self.scenario.autotest]
+        pmt, read_led, erase_led, light, motors = values
+        self._state("0001110")
+        frames = [
+            build_reader_frame("V", f"{pmt:07d}"),
+            build_reader_frame("E", f"{read_led:07d}"),
+            build_reader_frame("F", f"{erase_led:07d}"),
+            build_reader_frame("L", f"{light:07d}"),
+            build_reader_frame("M", f"{motors:07d}"),
+        ]
+        for index, raw in enumerate(frames):
+            self._schedule(100 + index * 130, lambda value=raw: self._emit(value))
+
+    def _technical_read(self) -> None:
+        self.generation += 1
+        self.running = True
+        sample_count = max(5, min(100, self.read_time_ms // 100 + 2))
+        for index in range(sample_count):
+            def sample(position: int = index) -> None:
+                count = max(0, self.scenario.hp10_counts // sample_count + self.random.randint(-5, 5))
+                current = 890 + self.random.randint(-8, 8)
+                light = 380 + position * 3 + self.random.randint(-5, 5)
+                frames = [
+                    build_reader_frame("A", f"{count:09d}"),
+                    build_reader_frame("B", f"{max(0, count // 2):09d}"),
+                    build_reader_frame("E", f"{current:09d}"),
+                    build_reader_frame("T", f"{position:09d}"),
+                    build_reader_frame("D", f"{light:09d}"),
+                ]
+                self._emit_many(frames)
+
+            self._schedule(index * 100, sample)
+        self._schedule(sample_count * 100 + 20, self._technical_finish)
+
+    def _technical_finish(self) -> None:
+        self.running = False
+        self._state("0000101")
+
+    def _technical_erase(self) -> None:
+        self.running = True
+        self._state("0000110")
+        self._schedule(max(500, min(self.erase_time_ms, 6000)), self._technical_finish)
+
+    def _disconnect_fault(self) -> None:
+        self.connected = False
+        self.running = False
+        self.generation += 1
+        self.on_disconnect("Desconexão simulada durante o ciclo")
