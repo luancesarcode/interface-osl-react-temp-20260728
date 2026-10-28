@@ -4,11 +4,13 @@ import { useAppDispatch } from '@/app/store'
 import { Button } from '@/components/ui/Button'
 import { GlassSurface } from '@/components/ui/Surface'
 import { t } from '@/content/i18n'
+import { useSerialConnection } from '@/lib/serialConnection'
 
 /** Estado de boas-vindas/desconectado da página Leitura (ex-QuadroInicial). */
 export function WelcomeState() {
   const dispatch = useAppDispatch()
   const navigate = useNavigate()
+  const serial = useSerialConnection()
 
   return (
     <GlassSurface className="flex h-full flex-col items-center justify-center gap-5 px-8 py-10 text-center">
@@ -29,7 +31,7 @@ export function WelcomeState() {
       <Button
         variant="primary"
         size="lg"
-        onClick={() => dispatch({ type: 'CONNECT' })}
+        onClick={() => dispatch({ type: 'CONNECT', ...serial.options })}
         data-autofocus
       >
         <Cable aria-hidden className="size-4.5" />

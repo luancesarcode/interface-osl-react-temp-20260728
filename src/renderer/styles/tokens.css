@@ -1,6 +1,6 @@
 /*
  * Design tokens — OSLMeter3001A
- * Temas claro e escuro via [data-theme]. Os valores seguem AGENTE.md §8.
+ * Temas claro e escuro via [data-theme].
  */
 :root {
   color-scheme: light;

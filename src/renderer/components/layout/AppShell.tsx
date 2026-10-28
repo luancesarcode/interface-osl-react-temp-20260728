@@ -2,14 +2,13 @@ import { useEffect, useRef, type ReactNode } from 'react'
 import { useLocation } from 'react-router-dom'
 import { t } from '@/content/i18n'
 import { AboutDialog } from '@/features/about/AboutDialog'
-import { LoginDialog } from '@/features/auth/LoginDialog'
+import { AutomaticCompletionDialog } from '@/features/reading/AutomaticCompletionDialog'
 import { NavigationDock } from './NavigationDock'
-import { StatusBar } from './StatusBar'
 import { TitleBar } from './TitleBar'
 
 /**
- * Shell da aplicação em cinco zonas: barra de título, dock lateral,
- * cabeçalho de página (nas páginas), área de conteúdo e barra de status.
+ * Shell da aplicação: barra de título, navegação lateral e área principal.
+ * Cada página fornece seu próprio cabeçalho quando necessário.
  */
 export function AppShell({ children }: { children: ReactNode }) {
   const location = useLocation()
@@ -43,10 +42,8 @@ export function AppShell({ children }: { children: ReactNode }) {
         </main>
       </div>
 
-      <StatusBar />
-
-      <LoginDialog />
       <AboutDialog />
+      <AutomaticCompletionDialog />
     </div>
   )
 }

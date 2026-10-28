@@ -106,37 +106,6 @@ export interface ProtocolCommand {
   description: string
 }
 
-export type AutotestOutcome = 'success' | 'warning' | 'failure'
-
-export type ResultsVariant = 'filled' | 'empty'
-
-export type ProtectedArea = 'settings' | 'maintenance'
-
-export type ScenarioId =
-  | 'operacao-normal'
-  | 'desconectado'
-  | 'conectando'
-  | 'pronto'
-  | 'lendo-codigo'
-  | 'lendo-hp10'
-  | 'lendo-hp007'
-  | 'zerando'
-  | 'concluido-pronto'
-  | 'concluido-zerar'
-  | 'parada'
-  | 'falha-mecanica'
-  | 'timeout'
-  | 'resultados-preenchidos'
-  | 'resultados-vazios'
-  | 'autoteste-aprovado'
-  | 'autoteste-atencao'
-  | 'autoteste-falha'
-
-export interface ScenarioDefinition {
-  id: ScenarioId
-  label: string
-  group: 'Leitura' | 'Resultados' | 'Autoteste'
-}
 
 export interface ToastItem {
   id: number

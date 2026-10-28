@@ -5,16 +5,24 @@ import json
 import logging
 from pathlib import Path
 import re
+import shutil
 import threading
+import time
 from typing import Any, Callable
 from uuid import uuid4
 
-from .database import Database
+from .auth import AuthFault, AuthManager, ClientFactory
+from .database import AccountError, Database
 from .domain import CalculationSnapshot, calculate_reading, determine_status
 from .protocol import INFO_CODES, IncrementalFrameParser, explain_frame, parse_frame
 from .reporting import write_pdf, write_xlsx
 from .simulator import list_scenarios
-from .transport import DemoTransport, EquipmentTransport, SerialTransport, available_serial_ports
+from .transport import (
+    EquipmentTransport,
+    SerialTransport,
+    SimulatorTransport,
+    available_serial_ports,
+)
 
 EventCallback = Callable[[str, dict[str, Any]], None]
 
@@ -38,6 +46,34 @@ STAGE_BY_INFO = {
     "0010010": "timeout",
 }
 
+# Métodos RPC acessíveis sem sessão. Parar o ciclo é uma ação de segurança e
+# nunca depende de login.
+PUBLIC_METHODS = {
+    "system.get_status",
+    "auth.status",
+    "auth.login",
+    "auth.verify_mfa",
+    "auth.logout",
+    "cycle.stop",
+}
+# Disponíveis enquanto a troca obrigatória de senha não foi feita.
+PASSWORD_CHANGE_METHODS = {"auth.change_password"}
+ADMIN_METHODS = {
+    "settings.update",
+    "maintenance.send_raw",
+    "records.create",
+    "records.update",
+    "records.delete",
+    "users.list",
+    "users.create",
+    "users.update",
+    "users.reset_password",
+    "rad.configure",
+    "rad.unlink",
+    "simulation.configure",
+    "simulation.reset",
+}
+
 
 class BackendFault(RuntimeError):
     def __init__(self, code: str, message: str, data: dict[str, Any] | None = None):
@@ -54,13 +90,20 @@ class BackendService:
         data_root: Path,
         emit: EventCallback,
         *,
-        initial_mode: str = "demo",
+        transport_kind: str = "serial",
+        default_port: str = "COM7",
+        rad_client_factory: ClientFactory | None = None,
     ):
         self.data_root = data_root
         self.data_root.mkdir(parents=True, exist_ok=True)
         self.emit = emit
-        self.mode = initial_mode if initial_mode in {"demo", "hardware"} else "demo"
-        self.scenario = "normal_rapido"
+        self.transport_kind = (
+            transport_kind if transport_kind in {"simulator", "serial"} else "serial"
+        )
+        self.default_port = default_port
+        self.scenario = "normal"
+        self.simulation_seed = 3001
+        self.simulation_profile: dict[str, int | float] = {}
         self.transport: EquipmentTransport | None = None
         self.parser = IncrementalFrameParser()
         self.connection = "disconnected"
@@ -68,18 +111,39 @@ class BackendService:
         self.baud = 115200
         self.reader_id = "3001A01"
         self.cycle: dict[str, Any] | None = None
+        self.batch: dict[str, Any] | None = None
         self.last_fault: dict[str, Any] | None = None
         self.autotest_values: dict[str, Any] = {}
         self.autotest_active = False
+        self._handshake_received = threading.Event()
         self._lock = threading.RLock()
         self._logger = logging.getLogger("osl_backend.service")
         self.db = self._open_database()
+        self.auth = AuthManager(
+            self.db,
+            self.emit,
+            keepalive=lambda: self.cycle is not None or self.batch is not None,
+            client_factory=rad_client_factory,
+        )
+        self.auth.start()
 
     def _open_database(self) -> Database:
-        filename = "osl_demo.sqlite3" if self.mode == "demo" else "osl_production.sqlite3"
-        return Database(self.data_root / "database" / filename, demo=self.mode == "demo")
+        database_dir = self.data_root / "database"
+        database_dir.mkdir(parents=True, exist_ok=True)
+        path = database_dir / "oslmeter.sqlite3"
+        if not path.exists():
+            for legacy_name in ("osl_production.sqlite3", "osl_demo.sqlite3"):
+                legacy = database_dir / legacy_name
+                if legacy.exists():
+                    shutil.copy2(legacy, path)
+                    break
+        return Database(
+            path,
+            default_simulated=self.transport_kind == "simulator",
+        )
 
     def close(self) -> None:
+        self.auth.stop()
         self.disconnect()
         self.db.close()
 
@@ -87,13 +151,26 @@ class BackendService:
         params = params or {}
         handlers: dict[str, Callable[[dict[str, Any]], Any]] = {
             "system.get_status": lambda _p: self.get_status(),
-            "system.set_mode": self.set_mode,
             "serial.list_ports": lambda _p: {"items": available_serial_ports()},
-            "serial.connect": self.connect,
-            "serial.disconnect": lambda _p: self.disconnect(),
+            "equipment.connect": self.connect,
+            "equipment.disconnect": lambda _p: self.disconnect(),
             "settings.get": lambda _p: self.db.settings(),
             "settings.update": self.update_settings,
+            "auth.status": lambda _p: self.auth.status(),
             "auth.login": self.authenticate,
+            "auth.verify_mfa": lambda p: self.auth.verify_mfa(str(p.get("code", ""))),
+            "auth.logout": lambda _p: self.auth.logout(),
+            "auth.change_password": lambda p: self.auth.change_password(
+                str(p.get("current_password", "")), str(p.get("new_password", ""))
+            ),
+            "users.list": lambda _p: {"items": self.db.list_users()},
+            "users.create": self.create_user,
+            "users.update": self.update_user,
+            "users.reset_password": self.reset_user_password,
+            "rad.status": lambda _p: self.auth.sync.status(),
+            "rad.sync_now": lambda _p: self.auth.sync.sync_now(),
+            "rad.configure": lambda p: self.auth.sync.configure(p),
+            "rad.unlink": lambda _p: self.auth.sync.unlink(),
             "cycle.start": self.start_cycle,
             "cycle.stop": lambda _p: self.stop_cycle(),
             "cycle.confirm_barcode": self.confirm_barcode,
@@ -106,73 +183,83 @@ class BackendService:
             "export.xlsx": lambda p: self.export_records(p, "xlsx"),
             "export.pdf": lambda p: self.export_records(p, "pdf"),
             "backup.create": lambda _p: self.create_backup(),
-            "demo.list_scenarios": lambda _p: {"items": list_scenarios()},
-            "demo.set_scenario": self.set_scenario,
-            "demo.reset": lambda _p: self.reset_demo(),
+            "simulation.list_scenarios": lambda _p: {"items": list_scenarios()},
+            "simulation.configure": self.configure_simulation,
+            "simulation.reset": lambda _p: self.reset_simulation(),
         }
         handler = handlers.get(method)
         if handler is None:
             raise BackendFault("METHOD_NOT_FOUND", f"Método não suportado: {method}")
-        return handler(params)
+        if method.startswith("simulation.") and self.transport_kind != "simulator":
+            raise BackendFault("NOT_SIMULATOR", "Disponível apenas com o simulador de bancada.")
+        try:
+            if method not in PUBLIC_METHODS:
+                self.auth.require(
+                    admin=method in ADMIN_METHODS,
+                    allow_password_change=method in PASSWORD_CHANGE_METHODS,
+                )
+            return handler(params)
+        except AuthFault as exc:
+            raise BackendFault(exc.code, str(exc), exc.data) from exc
+        except AccountError as exc:
+            raise BackendFault(exc.code, str(exc)) from exc
 
     def get_status(self) -> dict[str, Any]:
-        return {
+        status: dict[str, Any] = {
             "api_version": self.API_VERSION,
             "backend_version": "0.1.0",
-            "mode": self.mode,
-            "scenario": self.scenario,
+            "transport": self.transport_kind,
             "connection": self.connection,
             "port": self.port,
             "baud": self.baud,
             "reader_id": self.reader_id,
             "cycle": self._cycle_public(),
+            "batch": dict(self.batch) if self.batch else None,
             "last_fault": self.last_fault,
             "database_path": str(self.db.path),
             "capabilities": [
                 "serial",
-                "demo",
                 "sqlite",
                 "autotest",
                 "maintenance",
                 "backup",
                 "export_csv",
+                "accounts",
+                "rad_sync",
             ],
         }
-
-    def set_mode(self, params: dict[str, Any]) -> dict[str, Any]:
-        mode = str(params.get("mode", ""))
-        if mode not in {"demo", "hardware"}:
-            raise BackendFault("INVALID_MODE", "Modo deve ser 'demo' ou 'hardware'")
-        if self.connection != "disconnected" or self.cycle:
-            raise BackendFault(
-                "MODE_CHANGE_BLOCKED",
-                "Desconecte e finalize o ciclo antes de trocar o modo",
+        if self.transport_kind == "simulator":
+            status.update(
+                {
+                    "scenario": self.scenario,
+                    "simulation_seed": self.simulation_seed,
+                    "simulation_profile": dict(self.simulation_profile),
+                }
             )
-        if mode == self.mode:
-            return self.get_status()
-        self.db.close()
-        self.mode = mode
-        self.db = self._open_database()
-        self.emit("system.mode_changed", {"mode": mode})
-        return self.get_status()
+            status["capabilities"].append("simulator")
+        return status
 
     def connect(self, params: dict[str, Any]) -> dict[str, Any]:
         if self.connection == "connected":
             return self.get_status()
         self.connection = "connecting"
-        self.emit("connection.changed", {"status": "connecting", "mode": self.mode})
+        self.emit(
+            "connection.changed",
+            {"status": "connecting", "transport": self.transport_kind},
+        )
         try:
-            if self.mode == "demo":
-                seed = int(params.get("seed", 3001))
-                self.transport = DemoTransport(
+            if self.transport_kind == "simulator":
+                self.transport = SimulatorTransport(
                     self._on_bytes,
                     self._on_disconnect,
                     scenario=self.scenario,
-                    seed=seed,
+                    seed=self.simulation_seed,
                 )
-                self.port = "SIMULADOR_INTERNO"
+                if self.simulation_profile:
+                    self.transport.engine.configure_profile(**self.simulation_profile)
+                self.port = "SIMULADOR_PYTHON"
             else:
-                port = str(params.get("port", "")).strip()
+                port = str(params.get("port") or self.default_port).strip()
                 if not port:
                     raise BackendFault("PORT_REQUIRED", "Selecione uma porta serial")
                 self.baud = int(params.get("baud", 115200))
@@ -184,28 +271,70 @@ class BackendService:
                     self._on_disconnect,
                 )
             self.parser.reset()
+            self._handshake_received.clear()
             self.transport.open()
+            # O Arduino Mega reinicia ao abrir a USB/COM por causa do DTR.
+            # Aguarde o bootloader terminar antes de enviar os primeiros
+            # frames; sem isso o handshake pode ser perdido na inicializacao.
+            if self.transport_kind == "serial":
+                time.sleep(2.2)
+            self._send(self._configuration_command())
+            self._send("#S1%C1001&")
+            if self.transport_kind == "serial" and not self._handshake_received.wait(4.0):
+                raise BackendFault(
+                    "EQUIPMENT_HANDSHAKE_TIMEOUT",
+                    (
+                        f"Nenhuma resposta do equipamento em {self.port}. "
+                        "Confirme a porta e inicie o simulador de bancada."
+                    ),
+                )
             self.connection = "connected"
             self.emit(
                 "connection.changed",
                 {
                     "status": "connected",
-                    "mode": self.mode,
+                    "transport": self.transport_kind,
                     "port": self.port,
                     "baud": self.baud,
                 },
             )
-            self._send(self._configuration_command())
-            self._send("#S1%C1001&")
             return self.get_status()
-        except BackendFault:
+        except BackendFault as exc:
+            self._close_failed_connection()
             self.connection = "disconnected"
-            self.transport = None
+            self.emit(
+                "connection.changed",
+                {
+                    "status": "disconnected",
+                    "transport": self.transport_kind,
+                    "reason": str(exc),
+                    "code": exc.code,
+                },
+            )
             raise
         except Exception as exc:
+            self._close_failed_connection()
             self.connection = "disconnected"
-            self.transport = None
-            raise BackendFault("SERIAL_CONNECT_FAILED", f"Falha ao conectar: {exc}") from exc
+            self.emit(
+                "connection.changed",
+                {
+                    "status": "disconnected",
+                    "transport": self.transport_kind,
+                    "reason": str(exc),
+                    "code": "EQUIPMENT_CONNECT_FAILED",
+                },
+            )
+            raise BackendFault("EQUIPMENT_CONNECT_FAILED", f"Falha ao conectar: {exc}") from exc
+
+    def _close_failed_connection(self) -> None:
+        transport, self.transport = self.transport, None
+        if transport:
+            try:
+                transport.close()
+            except Exception:
+                self._logger.exception("falha ao fechar transporte após erro de conexão")
+        self.port = None
+        self.parser.reset()
 
     def disconnect(self) -> dict[str, Any]:
         transport, self.transport = self.transport, None
@@ -217,8 +346,12 @@ class BackendService:
         self.connection = "disconnected"
         self.port = None
         self.cycle = None
+        self.batch = None
         self.parser.reset()
-        self.emit("connection.changed", {"status": "disconnected", "mode": self.mode})
+        self.emit(
+            "connection.changed",
+            {"status": "disconnected", "transport": self.transport_kind},
+        )
         return self.get_status()
 
     def update_settings(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -232,31 +365,74 @@ class BackendService:
         password = str(params.get("password", ""))
         if not username or not password:
             raise BackendFault("INVALID_CREDENTIALS", "Usuário e senha são obrigatórios")
-        result = self.db.authenticate(username, password)
-        if not result["authenticated"]:
-            raise BackendFault("INVALID_CREDENTIALS", "Usuário ou senha inválidos")
-        return result
+        return self.auth.login(username, password)
+
+    def create_user(self, params: dict[str, Any]) -> dict[str, Any]:
+        return self.db.create_user(
+            str(params.get("username", "")),
+            str(params.get("display_name", "")),
+            str(params.get("password", "")),
+            str(params.get("role", "operator")),
+        )
+
+    def update_user(self, params: dict[str, Any]) -> dict[str, Any]:
+        changes = {key: params[key] for key in ("display_name", "role", "active") if key in params}
+        user = self.db.update_user(
+            str(params.get("username", "")),
+            changes,
+            acting_user=self.auth.current_username() or "",
+        )
+        self.auth.refresh_user()
+        return user
+
+    def reset_user_password(self, params: dict[str, Any]) -> dict[str, Any]:
+        username = str(params.get("username", ""))
+        self.db.set_password(username, str(params.get("password", "")), must_change=True)
+        return {"reset": True, "username": username.strip().lower()}
 
     def start_cycle(self, params: dict[str, Any]) -> dict[str, Any]:
         if self.connection != "connected" or not self.transport:
             raise BackendFault("NOT_CONNECTED", "Conecte a leitora antes de iniciar")
-        if self.cycle is not None:
+        if self.cycle is not None or self.batch is not None:
             raise BackendFault("CYCLE_BUSY", "Já existe um ciclo em andamento")
         mode = str(params.get("mode", "automatic"))
         if mode not in {"automatic", "calibration", "erase"}:
             raise BackendFault("INVALID_READING_MODE", "Modo de leitura inválido")
+        continuous = bool(params.get("continuous")) and mode == "automatic"
         barcode = str(params.get("barcode") or "0080019824").strip()
         if not re.fullmatch(r"\d{7,10}", barcode):
             raise BackendFault("INVALID_BARCODE", "Código de barras deve conter de 7 a 10 dígitos")
         try:
             dosimeter = self.db.get_dosimeter(barcode)
-        except LookupError:
-            if self.mode == "demo":
-                raise BackendFault("DOSIMETER_NOT_FOUND", f"Dosímetro não cadastrado: {barcode}")
-            raise
+        except LookupError as exc:
+            raise BackendFault(
+                "DOSIMETER_NOT_FOUND",
+                f"Dosímetro não cadastrado: {barcode}",
+            ) from exc
+        if continuous:
+            self.batch = {
+                "batch_id": str(uuid4()),
+                "mode": mode,
+                "completed_count": 0,
+                "last_stage": None,
+                "stop_requested": False,
+                "started_at": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+            }
+        self._create_cycle(mode, barcode, dosimeter)
+        self.last_fault = None
+        self._start_current_cycle()
+        return self._cycle_public() or {}
+
+    def _create_cycle(
+        self,
+        mode: str,
+        barcode: str,
+        dosimeter: dict[str, Any],
+    ) -> None:
         cycle_id = str(uuid4())
         self.cycle = {
             "cycle_id": cycle_id,
+            "batch_id": self.batch["batch_id"] if self.batch else None,
             "mode": mode,
             "barcode": barcode,
             "stage": "feeding",
@@ -264,26 +440,58 @@ class BackendService:
             "primary_counts": {"hp10": None, "hp007": None},
             "reread_counts": {"hp10": None, "hp007": None},
             "dosimeter": dosimeter,
+            "barcode_announced": False,
+            "simulated": self.transport_kind == "simulator",
             "started_at": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
             "stop_requested": False,
+            "operator": self.auth.current_username(),
         }
-        self.last_fault = None
         self.emit(
             "cycle.state_changed",
             {
                 "cycle_id": cycle_id,
+                "batch_id": self.cycle["batch_id"],
                 "stage": "feeding",
                 "barcode": barcode,
                 "mode": mode,
+                "completed_count": (
+                    self.batch["completed_count"] if self.batch else 0
+                ),
             },
         )
+
+    def _start_current_cycle(self) -> None:
+        if not self.cycle or self.connection != "connected":
+            return
         self._send(self._configuration_command())
         self._send("#S1%C0001&")
-        return self._cycle_public() or {}
+
+    def _continue_automatic_batch(self, batch_id: str, cycle_id: str) -> None:
+        with self._lock:
+            if (
+                not self.batch
+                or self.batch["batch_id"] != batch_id
+                or self.batch.get("stop_requested")
+                or not self.cycle
+                or self.cycle["cycle_id"] != cycle_id
+                or self.connection != "connected"
+            ):
+                return
+            try:
+                self._start_current_cycle()
+            except Exception as exc:
+                self._logger.exception("falha ao iniciar o próximo dosímetro")
+                self._raise_fault(
+                    "AUTOMATIC_SEQUENCE_FAILED",
+                    f"Falha ao iniciar o próximo dosímetro: {exc}",
+                    "timeout",
+                )
 
     def stop_cycle(self) -> dict[str, Any]:
         if not self.cycle:
             return {"stopped": False, "reason": "no_active_cycle"}
+        if self.batch:
+            self.batch["stop_requested"] = True
         self.cycle["stop_requested"] = True
         self.cycle["stage"] = "stopping"
         self.emit(
@@ -361,38 +569,96 @@ class BackendService:
 
     def export_records(self, params: dict[str, Any], output_format: str) -> dict[str, Any]:
         dataset = str(params.get("dataset", "readings"))
-        rows = self.db.query(dataset, limit=2000)["items"]
-        destination_dir = self.data_root / "exports"
-        if output_format == "pdf":
-            path = write_pdf(rows, dataset, destination_dir)
+        requested_rows = params.get("rows")
+        if requested_rows is None:
+            rows = self.db.query(dataset, limit=2000)["items"]
+        elif isinstance(requested_rows, list) and all(isinstance(row, dict) for row in requested_rows):
+            rows = [dict(row) for row in requested_rows]
         else:
-            path = write_xlsx(rows, dataset, destination_dir)
+            raise BackendFault("INVALID_EXPORT_ROWS", "As linhas da exportação são inválidas")
+        requested_headers = params.get("headers")
+        if requested_headers is None:
+            headers = None
+        elif isinstance(requested_headers, list) and all(isinstance(header, str) for header in requested_headers):
+            headers = list(requested_headers)
+        else:
+            raise BackendFault("INVALID_EXPORT_HEADERS", "As colunas da exportação são inválidas")
+        destination_dir = self.data_root / "exports"
+        requested_destination = str(params.get("destination", "")).strip()
+        destination = Path(requested_destination) if requested_destination else None
+        if destination is not None and destination.suffix.lower() != f".{output_format}":
+            raise BackendFault(
+                "INVALID_EXPORT_DESTINATION",
+                f"O arquivo de exportação deve usar a extensão .{output_format}",
+            )
+        if output_format == "pdf":
+            path = write_pdf(rows, dataset, destination_dir, destination=destination, headers=headers)
+        else:
+            path = write_xlsx(rows, dataset, destination_dir, destination=destination, headers=headers)
         return {"path": str(path), "format": output_format}
 
     def create_backup(self) -> dict[str, Any]:
         path = self.db.backup(self.data_root / "backups")
         return {"path": str(path)}
 
-    def set_scenario(self, params: dict[str, Any]) -> dict[str, Any]:
-        if self.mode != "demo":
-            raise BackendFault("DEMO_ONLY", "Cenários existem somente no modo demonstração")
+    def configure_simulation(self, params: dict[str, Any]) -> dict[str, Any]:
         if self.cycle:
             raise BackendFault("CYCLE_BUSY", "Finalize o ciclo antes de trocar o cenário")
-        name = str(params.get("scenario", ""))
+        name = str(params.get("scenario", self.scenario))
         known = {item["name"] for item in list_scenarios()}
         if name not in known:
             raise BackendFault("INVALID_SCENARIO", f"Cenário desconhecido: {name}")
+        seed = int(params.get("seed", self.simulation_seed))
+        profile_fields = {
+            "speed": float,
+            "hp10_counts": int,
+            "hp007_counts": int,
+            "blank_hp10_counts": int,
+            "blank_hp007_counts": int,
+            "jitter_ms": int,
+        }
+        profile: dict[str, int | float] = {}
+        for field, cast in profile_fields.items():
+            value = params.get(field)
+            if value is not None:
+                profile[field] = cast(value)
+        if "speed" in profile and not 0.01 <= float(profile["speed"]) <= 5:
+            raise BackendFault("INVALID_PROFILE", "Velocidade deve estar entre 0,01 e 5")
+        for field in (
+            "hp10_counts",
+            "hp007_counts",
+            "blank_hp10_counts",
+            "blank_hp007_counts",
+            "jitter_ms",
+        ):
+            if field in profile and int(profile[field]) < 0:
+                raise BackendFault("INVALID_PROFILE", f"{field} não pode ser negativo")
         self.scenario = name
-        if isinstance(self.transport, DemoTransport):
-            self.transport.engine.set_scenario(name, seed=int(params.get("seed", 3001)))
-        self.emit("demo.scenario_changed", {"scenario": name})
-        return {"scenario": name}
+        self.simulation_seed = seed
+        self.simulation_profile = profile
+        if isinstance(self.transport, SimulatorTransport):
+            self.transport.engine.set_scenario(name, seed=seed)
+            if profile:
+                self.transport.engine.configure_profile(**profile)
+        result = {"scenario": name, "seed": seed, "profile": dict(profile)}
+        self.emit("simulation.configuration_changed", result)
+        return result
 
-    def reset_demo(self) -> dict[str, Any]:
+    def reset_simulation(self) -> dict[str, Any]:
         if self.connection != "disconnected":
-            raise BackendFault("DISCONNECT_REQUIRED", "Desconecte antes de restaurar a demonstração")
-        self.db.reset_demo()
-        return {"reset": True}
+            raise BackendFault(
+                "DISCONNECT_REQUIRED",
+                "Desconecte antes de restaurar o ambiente de simulação",
+            )
+        backup = self.db.reset_environment()
+        self.scenario = "normal"
+        self.simulation_seed = 3001
+        self.simulation_profile = {}
+        self.emit(
+            "simulation.configuration_changed",
+            {"scenario": self.scenario, "seed": self.simulation_seed, "profile": {}},
+        )
+        return {"reset": True, "backup_path": str(backup)}
 
     def _configuration_command(self, settings: dict[str, Any] | None = None) -> str:
         settings = settings or self.db.settings()
@@ -454,10 +720,17 @@ class BackendService:
             return
         if frame.kind == "R":
             self.reader_id = frame.value
+            self._handshake_received.set()
             self.emit("reader.identified", {"reader_id": self.reader_id})
             return
         if frame.kind == "I":
             self._handle_info(frame.value)
+            return
+        if frame.kind == "C":
+            self._handle_barcode(frame.value)
+            return
+        if frame.kind == "T" and frame.value == "000000000":
+            self._handle_empty_tower()
             return
         if frame.kind in {"A", "B"}:
             self._handle_count(frame.kind, frame.value)
@@ -467,6 +740,12 @@ class BackendService:
 
     def _handle_info(self, code: str) -> None:
         stage = STAGE_BY_INFO.get(code)
+        # O equipamento emite "inicialização/pronto" (0000000) logo após
+        # aceitar o Start e "aguardando recarga" (0001011) antes do evento de
+        # conclusão. Esses frames não podem fazer a UI regredir visualmente
+        # para a etapa 1 enquanto existe um ciclo ativo.
+        if self.cycle and code in {"0000000", "0001011"}:
+            stage = None
         if self.cycle and stage:
             self.cycle["stage"] = stage
             self.emit(
@@ -480,15 +759,19 @@ class BackendService:
                 },
             )
         if code == "0000100" and self.cycle:
-            self.emit(
-                "barcode.received",
-                {
-                    "cycle_id": self.cycle["cycle_id"],
-                    "barcode": self.cycle["barcode"],
-                    "known": True,
-                },
-            )
-            self._send("#S1%C0110&")
+            if not self.cycle.get("barcode_announced"):
+                self.emit(
+                    "barcode.received",
+                    {
+                        "cycle_id": self.cycle["cycle_id"],
+                        "barcode": self.cycle["barcode"],
+                        "known": self.cycle.get("dosimeter") is not None,
+                    },
+                )
+            if self.cycle.get("dosimeter") is not None:
+                self._send("#S1%C0110&")
+            else:
+                self._send("#S1%C0101&")
         elif code == "0000101" and self.cycle:
             status = self._current_status()
             if self.cycle["mode"] in {"erase", "calibration"} or status == "Need to Erase":
@@ -505,6 +788,7 @@ class BackendService:
         elif code == "0001101" and self.cycle:
             cycle_id = self.cycle["cycle_id"]
             self.cycle = None
+            self.batch = None
             self.emit(
                 "cycle.state_changed",
                 {"cycle_id": cycle_id, "stage": "idle", "interrupted": True},
@@ -512,6 +796,112 @@ class BackendService:
         elif code in {"0001100", "0010010"}:
             fault_code = "MECHANICAL_FAILURE" if code == "0001100" else "COMMUNICATION_TIMEOUT"
             self._raise_fault(fault_code, INFO_CODES[code], stage or "timeout")
+
+    def _handle_barcode(self, raw_value: str) -> None:
+        if not self.cycle:
+            return
+        simulated_source = raw_value.startswith("S")
+        barcode = raw_value[1:] if simulated_source else raw_value
+        if not re.fullmatch(r"\d{7,10}", barcode):
+            self.cycle["dosimeter"] = None
+            self.cycle["barcode_announced"] = True
+            self.emit(
+                "barcode.received",
+                {
+                    "cycle_id": self.cycle["cycle_id"],
+                    "barcode": barcode,
+                    "known": False,
+                },
+            )
+            self._raise_fault(
+                "INVALID_BARCODE",
+                f"Código de barras inválido recebido: {barcode}",
+                "barcode",
+            )
+            return
+        try:
+            dosimeter = self.db.get_dosimeter(barcode)
+        except LookupError:
+            if simulated_source:
+                today = datetime.now(timezone.utc).date().isoformat()
+                dosimeter = self.db.create_record(
+                    "dosimeters",
+                    {
+                        "id": barcode,
+                        "ecc_hp10": 1.0,
+                        "ecc_hp007": 1.0,
+                        "active": True,
+                        "begin_date": today,
+                        "end_date": "2099-12-31",
+                    },
+                )
+            else:
+                dosimeter = None
+        self.cycle["barcode"] = barcode
+        self.cycle["dosimeter"] = dosimeter
+        self.cycle["simulated"] = simulated_source
+        self.cycle["barcode_announced"] = True
+        self.emit(
+            "barcode.received",
+            {
+                "cycle_id": self.cycle["cycle_id"],
+                "barcode": barcode,
+                "known": dosimeter is not None,
+                "simulated": simulated_source,
+            },
+        )
+
+    def _handle_empty_tower(self) -> None:
+        if not self.cycle or self.cycle.get("stage") not in {
+            "idle",
+            "feeding",
+            "barcode",
+        }:
+            return
+        cycle_id = self.cycle["cycle_id"]
+        if self.batch and self.batch["completed_count"] > 0:
+            batch = self.batch
+            stage = str(batch["last_stage"] or "completed-ready")
+            self.cycle = None
+            self.batch = None
+            self.emit(
+                "cycle.state_changed",
+                {
+                    "cycle_id": cycle_id,
+                    "batch_id": batch["batch_id"],
+                    "stage": stage,
+                    "completed_count": batch["completed_count"],
+                },
+            )
+            self.emit(
+                "batch.completed",
+                {
+                    "batch_id": batch["batch_id"],
+                    "stage": stage,
+                    "total_readings": batch["completed_count"],
+                    "started_at": batch["started_at"],
+                    "completed_at": datetime.now(timezone.utc).isoformat(
+                        timespec="milliseconds"
+                    ),
+                },
+            )
+            return
+        self._raise_fault(
+            "TOWER_EMPTY",
+            "A torre do equipamento está sem dosímetros.",
+            "idle",
+        )
+        self.cycle = None
+        self.batch = None
+        self.emit(
+            "cycle.state_changed",
+            {
+                "cycle_id": cycle_id,
+                "stage": "idle",
+                "interrupted": True,
+                "reason": "tower_empty",
+            },
+        )
 
     def _handle_count(self, kind: str, raw_value: str) -> None:
         try:
@@ -594,6 +984,7 @@ class BackendService:
         ):
             cycle_id = self.cycle["cycle_id"]
             self.cycle = None
+            self.batch = None
             self._raise_fault(
                 "BARCODE_REJECTED",
                 "Ciclo encerrado sem leitura; confirme o cadastro do código de barras",
@@ -628,15 +1019,25 @@ class BackendService:
                 "ecc_hp007": calculated["ecc_hp007"],
                 "reader_rcf": calculated["reader_rcf"],
                 "status": calculated["status"],
-                "simulated": self.mode == "demo",
+                "simulated": bool(
+                    self.cycle.get("simulated")
+                    or self.transport_kind == "simulator"
+                ),
+                "operator": self.cycle.get("operator"),
             }
         )
+        self.auth.sync.trigger()
         cycle_id = self.cycle["cycle_id"]
         stage = (
             "completed-erase"
             if calculated["status"] == "Need to Erase"
             else "completed-ready"
         )
+        batch = self.batch
+        if batch and batch["batch_id"] == self.cycle.get("batch_id"):
+            batch["completed_count"] += 1
+            batch["last_stage"] = stage
+        batch_active = bool(batch and not batch.get("stop_requested"))
         self.cycle = None
         self.emit(
             "cycle.completed",
@@ -644,8 +1045,34 @@ class BackendService:
                 "cycle_id": cycle_id,
                 "stage": stage,
                 "record": record,
+                "batch_id": batch["batch_id"] if batch else None,
+                "batch_active": batch_active,
+                "completed_count": batch["completed_count"] if batch else 1,
             },
         )
+        if batch and not batch_active:
+            self.batch = None
+        if batch_active and batch:
+            try:
+                dosimeter = self.db.get_dosimeter(record["dosimeter_id"])
+            except LookupError:
+                self.batch = None
+                self._raise_fault(
+                    "DOSIMETER_NOT_FOUND",
+                    f"Dosímetro não cadastrado: {record['dosimeter_id']}",
+                    "idle",
+                )
+                return
+            self._create_cycle(str(batch["mode"]), str(record["dosimeter_id"]), dosimeter)
+            assert self.cycle is not None
+            next_cycle_id = self.cycle["cycle_id"]
+            timer = threading.Timer(
+                0.15,
+                self._continue_automatic_batch,
+                args=(str(batch["batch_id"]), next_cycle_id),
+            )
+            timer.daemon = True
+            timer.start()
 
     def _handle_autotest(self, kind: str, value: str) -> None:
         if not self.autotest_active:
@@ -664,7 +1091,9 @@ class BackendService:
             numeric = 0
         self.autotest_values[key] = numeric
         results = self._diagnostic_results()
-        completed = kind == "M" and len(self.autotest_values) >= 5
+        # Timers muito acelerados podem ser entregues fora da ordem nominal no
+        # Windows. A conclusão depende do conjunto completo, não do último tipo.
+        completed = len(self.autotest_values) >= 5
         outcome = self._diagnostic_outcome(results) if completed else None
         self.emit(
             "autotest.updated",
@@ -735,10 +1164,16 @@ class BackendService:
     def _on_disconnect(self, reason: str) -> None:
         self.connection = "disconnected"
         self.transport = None
+        self.cycle = None
+        self.batch = None
         self._raise_fault("SERIAL_DISCONNECTED", reason, "timeout")
         self.emit(
             "connection.changed",
-            {"status": "disconnected", "mode": self.mode, "reason": reason},
+            {
+                "status": "disconnected",
+                "transport": self.transport_kind,
+                "reason": reason,
+            },
         )
 
     def _cycle_public(self) -> dict[str, Any] | None:

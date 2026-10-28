@@ -19,49 +19,51 @@ class Scenario:
     autotest: str = "success"
     fault: str | None = None
     delivery: str = "normal"
-    speed: float = 0.12
+    speed: float = 1.0
     jitter_ms: int = 0
 
 
+# speed=1.0 reproduz o ritmo real do equipamento;
+# valores menores aceleram o relógio para validações rápidas e testes.
 SCENARIOS: dict[str, Scenario] = {
-    "normal": Scenario("normal", speed=0.35),
-    "normal_rapido": Scenario("normal_rapido", speed=0.06),
+    "normal": Scenario("normal", speed=1.0),
+    "normal_rapido": Scenario("normal_rapido", speed=0.15),
     "precisa_zerar": Scenario(
         "precisa_zerar",
         hp10_counts=12845,
         hp007_counts=13910,
-        speed=0.1,
+        speed=1.0,
     ),
     "somente_zeramento": Scenario(
         "somente_zeramento",
         hp10_counts=9000,
         hp007_counts=9500,
-        speed=0.1,
+        speed=1.0,
     ),
-    "barcode_desconhecido": Scenario("barcode_desconhecido", fault="barcode", speed=0.1),
-    "autoteste_alerta": Scenario("autoteste_alerta", autotest="warning", speed=0.1),
-    "autoteste_falha": Scenario("autoteste_falha", autotest="failure", speed=0.1),
-    "falha_mecanica": Scenario("falha_mecanica", fault="mechanical", speed=0.1),
-    "timeout_hp10": Scenario("timeout_hp10", fault="timeout_hp10", speed=0.1),
-    "timeout_hp007": Scenario("timeout_hp007", fault="timeout_hp007", speed=0.1),
+    "barcode_desconhecido": Scenario("barcode_desconhecido", fault="barcode", speed=1.0),
+    "autoteste_alerta": Scenario("autoteste_alerta", autotest="warning", speed=1.0),
+    "autoteste_falha": Scenario("autoteste_falha", autotest="failure", speed=1.0),
+    "falha_mecanica": Scenario("falha_mecanica", fault="mechanical", speed=1.0),
+    "timeout_hp10": Scenario("timeout_hp10", fault="timeout_hp10", speed=1.0),
+    "timeout_hp007": Scenario("timeout_hp007", fault="timeout_hp007", speed=1.0),
     "desconexao_durante_ciclo": Scenario(
         "desconexao_durante_ciclo",
         fault="disconnect",
-        speed=0.1,
+        speed=1.0,
     ),
-    "frames_fragmentados": Scenario("frames_fragmentados", delivery="fragmented", speed=0.08),
-    "frames_concatenados": Scenario("frames_concatenados", delivery="concatenated", speed=0.08),
-    "frame_corrompido": Scenario("frame_corrompido", delivery="corrupted", speed=0.1),
-    "frame_duplicado": Scenario("frame_duplicado", delivery="duplicate", speed=0.08),
-    "frame_perdido": Scenario("frame_perdido", delivery="drop", speed=0.08),
-    "frame_desconhecido": Scenario("frame_desconhecido", delivery="unknown", speed=0.08),
-    "ruido_serial": Scenario("ruido_serial", delivery="noise", speed=0.08),
-    "atraso_jitter": Scenario("atraso_jitter", speed=0.25, jitter_ms=180),
+    "frames_fragmentados": Scenario("frames_fragmentados", delivery="fragmented", speed=1.0),
+    "frames_concatenados": Scenario("frames_concatenados", delivery="concatenated", speed=1.0),
+    "frame_corrompido": Scenario("frame_corrompido", delivery="corrupted", speed=1.0),
+    "frame_duplicado": Scenario("frame_duplicado", delivery="duplicate", speed=1.0),
+    "frame_perdido": Scenario("frame_perdido", delivery="drop", speed=1.0),
+    "frame_desconhecido": Scenario("frame_desconhecido", delivery="unknown", speed=1.0),
+    "ruido_serial": Scenario("ruido_serial", delivery="noise", speed=1.0),
+    "atraso_jitter": Scenario("atraso_jitter", speed=1.0, jitter_ms=180),
     "saturacao": Scenario(
         "saturacao",
         hp10_counts=999_999_999,
         hp007_counts=999_999_999,
-        speed=0.08,
+        speed=1.0,
     ),
 }
 
@@ -73,6 +75,11 @@ def list_scenarios() -> list[dict[str, object]]:
             "fault": item.fault,
             "delivery": item.delivery,
             "speed": item.speed,
+            "hp10_counts": item.hp10_counts,
+            "hp007_counts": item.hp007_counts,
+            "blank_hp10_counts": item.blank_hp10_counts,
+            "blank_hp007_counts": item.blank_hp007_counts,
+            "jitter_ms": item.jitter_ms,
         }
         for item in SCENARIOS.values()
     ]
@@ -86,8 +93,11 @@ class SimulatorEngine:
         on_data: Callable[[bytes], None],
         on_disconnect: Callable[[str], None] | None = None,
         *,
-        scenario: str = "normal_rapido",
+        scenario: str = "normal",
         seed: int = 3001,
+        barcode_provider: Callable[[], str | None] | None = None,
+        on_cycle_started: Callable[[str], None] | None = None,
+        on_cycle_finished: Callable[[str], None] | None = None,
     ):
         if scenario not in SCENARIOS:
             raise ValueError(f"cenário desconhecido: {scenario}")
@@ -96,6 +106,10 @@ class SimulatorEngine:
         self.scenario = SCENARIOS[scenario]
         self.random = random.Random(seed)
         self.reader_id = "3001A01"
+        self.barcode_provider = barcode_provider
+        self.on_cycle_started = on_cycle_started or (lambda _barcode: None)
+        self.on_cycle_finished = on_cycle_finished or (lambda _barcode: None)
+        self.active_barcode: str | None = None
         self.connected = False
         self.running = False
         self.waiting_barcode = False
@@ -149,6 +163,7 @@ class SimulatorEngine:
         with self._lock:
             self.connected = False
             self.running = False
+            self.active_barcode = None
             self.generation += 1
             timers, self._timers = self._timers, []
         for timer in timers:
@@ -282,95 +297,123 @@ class SimulatorEngine:
     def _start(self) -> None:
         if self.running:
             return
+        barcode = (
+            self.barcode_provider()
+            if self.barcode_provider is not None
+            else "0080019824"
+        )
+        if barcode is None:
+            self._emit(build_reader_frame("T", "000000000"))
+            self._schedule(80, lambda: self._state("0001011"))
+            return
+        if not re.fullmatch(r"\d{7,10}", barcode):
+            raise ValueError(f"ID de dosímetro inválido na torre: {barcode}")
         self.generation += 1
         self.running = True
+        self.active_barcode = barcode
+        self.on_cycle_started(barcode)
         self.waiting_barcode = False
         self.waiting_erase = False
         if self.scenario.fault == "mechanical":
-            self._schedule(400, lambda: self._state("0001100"))
+            self._schedule(2000, lambda: self._state("0001100"))
             return
-        self._schedule(20, lambda: self._state("0000000"))
-        self._schedule(350, lambda: self._state("0000001"))
-        self._schedule(750, lambda: self._state("0000010"))
-        self._schedule(1150, lambda: self._state("0000011"))
+        # Alimentação mecânica no ritmo do equipamento (~5 s até o barcode).
+        self._schedule(300, lambda: self._state("0000000"))
+        self._schedule(1200, lambda: self._state("0000001"))
+        self._schedule(2400, lambda: self._state("0000010"))
+        self._schedule(3600, lambda: self._state("0000011"))
 
         def barcode() -> None:
             self.waiting_barcode = True
+            if self.active_barcode:
+                marker = "S" if self.barcode_provider is not None else ""
+                self._emit(
+                    build_reader_frame("C", f"{marker}{self.active_barcode}")
+                )
             self._state("0000100")
 
-        self._schedule(1500, barcode)
+        self._schedule(4800, barcode)
         if self.scenario.fault == "disconnect":
-            self._schedule(1050, self._disconnect_fault)
+            self._schedule(9000, self._disconnect_fault)
 
     def _confirm_barcode(self) -> None:
         if not self.running or not self.waiting_barcode:
             return
         self.waiting_barcode = False
         if self.scenario.fault == "barcode":
-            self._schedule(50, self._reject_barcode)
+            self._schedule(800, self._reject_barcode)
             return
-        self._schedule(80, self._read_automatic)
+        self._schedule(800, self._read_automatic)
 
     def _read_automatic(self) -> None:
+        # Cada canal respeita o tempo de leitura configurado (padrão 3000 ms),
+        # como no hardware real.
+        read_ms = max(800, self.read_time_ms)
         if self.scenario.fault == "timeout_hp10":
-            self._schedule(250, lambda: self._state("0010010"))
+            self._schedule(read_ms // 2, lambda: self._state("0010010"))
             return
         hp10 = max(0, self.scenario.hp10_counts + self.random.randint(-12, 12))
         hp007 = max(0, self.scenario.hp007_counts + self.random.randint(-12, 12))
-        self._schedule(120, lambda: self._emit(build_reader_frame("A", f"{hp10:09d}")))
-        self._schedule(260, lambda: self._state("0010000"))
+        self._schedule(read_ms, lambda: self._emit(build_reader_frame("A", f"{hp10:09d}")))
+        self._schedule(read_ms + 300, lambda: self._state("0010000"))
         if self.scenario.fault == "timeout_hp007":
-            self._schedule(420, lambda: self._state("0010010"))
+            self._schedule(read_ms + read_ms // 2, lambda: self._state("0010010"))
             return
-        self._schedule(380, lambda: self._emit(build_reader_frame("B", f"{hp007:09d}")))
-        self._schedule(520, lambda: self._state("0010001"))
+        self._schedule(2 * read_ms, lambda: self._emit(build_reader_frame("B", f"{hp007:09d}")))
+        self._schedule(2 * read_ms + 300, lambda: self._state("0010001"))
 
         def finished() -> None:
             self.waiting_erase = True
             self._state("0000101")
 
-        self._schedule(650, finished)
+        self._schedule(2 * read_ms + 800, finished)
 
     def _erase(self) -> None:
         if not self.running:
             return
         self.waiting_erase = False
         self._state("0000110")
-        self._schedule(500, lambda: self._state("0000111"))
+        erase_ms = max(1500, min(self.erase_time_ms, 8000))
+        self._schedule(int(erase_ms * 0.7), lambda: self._state("0000111"))
 
         def reread() -> None:
             self._emit_many([
                 build_reader_frame("A", f"{self.scenario.blank_hp10_counts:09d}"),
                 build_reader_frame("B", f"{self.scenario.blank_hp007_counts:09d}"),
             ])
-            self._schedule(180, lambda: self._state("0001000"))
+            self._schedule(400, lambda: self._state("0001000"))
 
-        self._schedule(max(700, min(self.erase_time_ms, 6000)), reread)
+        self._schedule(erase_ms, reread)
 
     def _eject(self) -> None:
         if not self.running:
             return
         self._state("0001001")
-        self._schedule(500, lambda: self._state("0001010"))
-        self._schedule(800, self._finish)
+        self._schedule(900, lambda: self._state("0001010"))
+        self._schedule(1500, self._finish)
 
     def _finish(self) -> None:
+        completed_barcode = self.active_barcode
         self.running = False
+        self.active_barcode = None
         self.waiting_barcode = False
         self.waiting_erase = False
         self._state("0001011")
+        if completed_barcode:
+            self.on_cycle_finished(completed_barcode)
 
     def _reject_barcode(self) -> None:
         if not self.running:
             return
         self.waiting_barcode = False
-        self._schedule(50, lambda: self._state("0001001"))
-        self._schedule(400, lambda: self._state("0001010"))
-        self._schedule(650, self._finish)
+        self._schedule(500, lambda: self._state("0001001"))
+        self._schedule(1400, lambda: self._state("0001010"))
+        self._schedule(2000, self._finish)
 
     def _stop(self) -> None:
         self.generation += 1
         self.running = False
+        self.active_barcode = None
         self.waiting_barcode = False
         self.waiting_erase = False
         if self.connected:
@@ -392,7 +435,7 @@ class SimulatorEngine:
             build_reader_frame("M", f"{motors:07d}"),
         ]
         for index, raw in enumerate(frames):
-            self._schedule(100 + index * 130, lambda value=raw: self._emit(value))
+            self._schedule(400 + index * 500, lambda value=raw: self._emit(value))
 
     def _technical_read(self) -> None:
         self.generation += 1

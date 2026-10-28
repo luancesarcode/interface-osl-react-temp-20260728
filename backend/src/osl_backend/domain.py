@@ -4,8 +4,6 @@ from dataclasses import asdict, dataclass
 from typing import Literal
 
 ERASE_THRESHOLD_FACTOR = 1.2
-DEFAULT_BASELINE_COUNTS = 2000
-
 ReadingStatus = Literal["Ready to Use", "Need to Erase"]
 
 
@@ -15,7 +13,7 @@ def calculate_dose_msv(
     ecc: float,
     reader_rcf: float,
 ) -> float:
-    """Fórmula confirmada pelo Java e pelo escopo do projeto."""
+    """Fórmula confirmada pelo protocolo e pelo escopo do projeto."""
     if counts < 0 or baseline_counts < 0:
         raise ValueError("contagens não podem ser negativas")
     if ecc <= 0 or reader_rcf <= 0:
@@ -96,4 +94,3 @@ def calculate_reading(
         ),
         snapshot=snapshot,
     )
-

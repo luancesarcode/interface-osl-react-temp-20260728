@@ -14,7 +14,7 @@ import type { Language, ToastItem } from '@/types/ui'
 
 type ToastInput = Omit<ToastItem, 'id'>
 
-const ToastContext = createContext<{ push: (toast: ToastInput) => void } | null>(null)
+const ToastContext = createContext<{ push: (toast: ToastInput) => void; clear: () => void } | null>(null)
 
 const toneConfig = {
   success: { icon: CheckCircle2, classes: 'text-success' },
@@ -41,14 +41,16 @@ export function ToastProvider({
     }, 4500)
   }, [])
 
-  const value = useMemo(() => ({ push }), [push])
+  const clear = useCallback(() => setToasts([]), [])
+
+  const value = useMemo(() => ({ push, clear }), [push, clear])
 
   return (
     <ToastContext.Provider value={value}>
       {children}
       <div
         aria-live="polite"
-        className="pointer-events-none fixed top-12 right-4 z-[70] flex w-80 flex-col gap-2"
+        className="pointer-events-none fixed top-12 right-4 z-[70] flex w-80 max-w-[calc(100vw-2rem)] flex-col gap-2"
       >
         {toasts.map((toast) => {
           const config = toneConfig[toast.tone]
@@ -60,9 +62,9 @@ export function ToastProvider({
             >
               <Icon className={cn('mt-0.5 size-5 shrink-0', config.classes)} aria-hidden />
               <div className="min-w-0 flex-1">
-                <p className="text-sm font-semibold text-ink">{toast.title}</p>
+                <p className="break-all text-sm font-semibold text-ink">{toast.title}</p>
                 {toast.description ? (
-                  <p className="mt-0.5 text-xs text-ink-muted">{toast.description}</p>
+                  <p className="mt-0.5 break-all text-xs text-ink-muted">{toast.description}</p>
                 ) : null}
               </div>
               <button

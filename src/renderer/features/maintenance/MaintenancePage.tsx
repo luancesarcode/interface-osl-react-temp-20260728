@@ -17,6 +17,7 @@ import {
 } from 'lucide-react'
 import { ConnectionBadge } from '@/components/domain/ConnectionBadge'
 import { useAppDispatch, useAppState } from '@/app/store'
+import { COMPLETED_STAGES } from '@/app/readingMachine'
 import { PageHeader } from '@/components/layout/PageHeader'
 import { Button } from '@/components/ui/Button'
 import { Dialog } from '@/components/ui/Dialog'
@@ -30,19 +31,15 @@ import { t } from '@/content/i18n'
 import { formatNumber, formatTime } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import { getBackendClient } from '@/lib/backendClient'
+import { useSerialConnection } from '@/lib/serialConnection'
 import {
   baudRateFixtures,
-  consoleLogFixtures,
   interpretFrame,
-  portFixtures,
-  simulatedReply,
-} from '@/mocks/fixtures'
-import type { ConnectionStatus, ConsoleLine, ConsoleLineType } from '@/types/ui'
+} from '@/lib/equipment'
+import type { ConsoleLineType } from '@/types/ui'
 import { ProtocolDrawer } from './ProtocolDrawer'
 
 type ConsoleFilter = 'all' | ConsoleLineType
-
-let lineId = 100
 
 export function MaintenancePage() {
   const filterConfig: { value: ConsoleFilter; label: string }[] = [
@@ -65,48 +62,20 @@ export function MaintenancePage() {
   const appState = useAppState()
   const dispatch = useAppDispatch()
   const backend = getBackendClient()
-  const [port, setPort] = useState('COM54')
-  const [ports, setPorts] = useState(portFixtures)
-  const [baud, setBaud] = useState('115200')
-  const [visualConnection, setVisualConnection] = useState<ConnectionStatus>('disconnected')
-  const connection = backend ? appState.connection : visualConnection
-  const [lines, setLines] = useState<ConsoleLine[]>([])
+  const serial = useSerialConnection()
+  const connection = appState.connection
   const [filter, setFilter] = useState<ConsoleFilter>('all')
   const [command, setCommand] = useState('')
   const [drawerOpen, setDrawerOpen] = useState(false)
   const [stopConfirm, setStopConfirm] = useState(false)
   const scrollRef = useRef<HTMLDivElement>(null)
-  const timers = useRef<number[]>([])
-
-  useEffect(() => {
-    return () => timers.current.forEach((timer) => window.clearTimeout(timer))
-  }, [])
-
-  useEffect(() => {
-    if (!backend) return
-    void backend.listPorts().then((result) => {
-      const detected = result.items.map((item) => item.device)
-      if (detected.length) {
-        setPorts(detected)
-        setPort(detected[0])
-      }
-    })
-    return backend.onEvent((event) => {
-      if (event.name !== 'console.line') return
-      const data = event.data
-      const type = String(data.type) as ConsoleLineType
-      setLines((current) => [
-        ...current.slice(-999),
-        {
-          id: `m-${lineId++}`,
-          time: String(data.time ?? formatTime()),
-          type,
-          raw: String(data.raw ?? ''),
-          meaning: typeof data.meaning === 'string' ? data.meaning : undefined,
-        },
-      ])
-    })
-  }, [backend])
+  const lines = appState.consoleLines
+  const completed = COMPLETED_STAGES.includes(appState.readingStage)
+  const stopping = appState.readingStage === 'stopping'
+  const cycleActive = appState.readingStage !== 'idle' && !completed
+  const canStart =
+    connection === 'connected' && (appState.readingStage === 'idle' || completed)
+  const canStop = connection === 'connected' && cycleActive && !stopping
 
   const visibleLines = useMemo(
     () => (filter === 'all' ? lines : lines.filter((line) => line.type === filter)),
@@ -118,42 +87,19 @@ export function MaintenancePage() {
     if (el) el.scrollTop = el.scrollHeight
   }, [visibleLines.length])
 
-  function schedule(fn: () => void, delay: number) {
-    timers.current.push(window.setTimeout(fn, delay))
-  }
-
   function pushLine(type: ConsoleLineType, raw: string, meaning?: string) {
-    setLines((current) => [
-      ...current,
-      { id: `m-${lineId++}`, time: formatTime(), type, raw, meaning: meaning ?? interpretFrame(raw) },
-    ])
+    dispatch({
+      type: 'APPEND_CONSOLE_LINE',
+      line: { time: formatTime(), type, raw, meaning: meaning ?? interpretFrame(raw) },
+    })
   }
 
   function connect() {
-    if (backend) {
-      dispatch({ type: 'CONNECT', port, baud: Number(baud) })
-      return
-    }
-    setVisualConnection('connecting')
-    schedule(() => {
-      setVisualConnection('connected')
-      setLines(consoleLogFixtures())
-      pushLine(
-        'tx',
-        '#S1%M1G3L03000P4Z05000Q4&',
-        t.maintenance.meanings.configureParametersDetail,
-      )
-    }, 1100)
+    dispatch({ type: 'CONNECT', ...serial.options })
   }
 
   function disconnect() {
-    timers.current.forEach((timer) => window.clearTimeout(timer))
-    timers.current = []
-    if (backend) {
-      dispatch({ type: 'DISCONNECT' })
-    } else {
-      setVisualConnection('disconnected')
-    }
+    dispatch({ type: 'DISCONNECT' })
   }
 
   function send(text?: string) {
@@ -166,28 +112,15 @@ export function MaintenancePage() {
       })
       return
     }
-    pushLine('tx', value)
-    setCommand('')
-    schedule(() => {
-      const reply = simulatedReply(value)
-      pushLine(reply.type, reply.raw)
-    }, 600)
+    pushLine('error', 'Backend do equipamento indisponível.')
   }
 
   function startProcess() {
-    send('#S1%C0001&')
-    if (backend) return
-    schedule(() => pushLine('rx', '#L1%I0000001&'), 1400)
+    dispatch({ type: 'START_CYCLE' })
   }
 
   function stopProcess() {
-    if (backend) {
-      void backend.sendRaw('#S1%C0010&')
-      setStopConfirm(false)
-      return
-    }
-    pushLine('tx', '#S1%C0010&')
-    schedule(() => pushLine('rx', '#L1%I0001101&'), 700)
+    dispatch({ type: 'STOP_CYCLE' })
     setStopConfirm(false)
   }
 
@@ -204,36 +137,89 @@ export function MaintenancePage() {
     }
   }
 
+  async function exportLog() {
+    if (visibleLines.length === 0) return
+    try {
+      const generatedAt = new Date()
+      const filename = `oslmeter_serial_${generatedAt
+        .toISOString()
+        .replace(/[:.]/g, '-')}.log`
+      const content = [
+        'OSLMeter3001A — Log de comunicação serial',
+        `Gerado em: ${generatedAt.toISOString()}`,
+        `Porta: ${serial.port} | Baud rate: ${serial.baud}`,
+        '',
+        ...visibleLines.map(
+          (line) =>
+            `${line.time} | ${line.type.toUpperCase()} | ${line.raw} | ${line.meaning ?? ''}`,
+        ),
+      ].join('\r\n')
+
+      if (window.electronAPI?.saveTextFile) {
+        const result = await window.electronAPI.saveTextFile({ filename, content })
+        if (result.canceled) return
+        toast.push({
+          title: t.maintenance.exported,
+          description: result.path,
+          tone: 'success',
+        })
+        return
+      }
+
+      const blob = new Blob([content], { type: 'text/plain;charset=utf-8' })
+      const url = URL.createObjectURL(blob)
+      const anchor = document.createElement('a')
+      anchor.href = url
+      anchor.download = filename
+      document.body.appendChild(anchor)
+      anchor.click()
+      anchor.remove()
+      URL.revokeObjectURL(url)
+      toast.push({ title: t.maintenance.exported, tone: 'success' })
+    } catch {
+      toast.push({ title: t.maintenance.exportFailed, tone: 'danger' })
+    }
+  }
+
   return (
-    <div className="mx-auto flex max-w-[1500px] flex-col gap-5 p-5 xl:p-6">
+    <div className="mx-auto flex min-h-full max-w-[1500px] flex-col gap-5 p-5 xl:p-6">
       <PageHeader
         title={t.maintenance.title}
         subtitle={t.maintenance.subtitle}
         actions={<ConnectionBadge status={connection} />}
       />
 
-      <LockedGate area="maintenance">
+      <LockedGate>
         <div className="flex flex-col gap-4">
           {/* Faixa de conexão */}
           <GlassSurface className="flex flex-wrap items-end gap-3 rounded-2xl px-4 py-3.5">
             <Select
-              label={t.maintenance.port}
-              value={port}
-              onChange={(event) => setPort(event.target.value)}
-              options={(appState.backendMode === 'demo' ? ['SIMULADOR_INTERNO'] : ports).map((p) => ({ value: p, label: p }))}
+              label={t.connection.port}
+              value={serial.port}
+              onChange={(event) => serial.setPort(event.target.value)}
+              options={serial.ports.map((port) => ({ value: port, label: port }))}
               disabled={connection !== 'disconnected'}
               className="w-32"
             />
             <Select
-              label={t.maintenance.baudRate}
-              value={baud}
-              onChange={(event) => setBaud(event.target.value)}
-              options={baudRateFixtures.map((b) => ({ value: String(b), label: formatNumber(b) }))}
+              label={t.connection.baudRate}
+              value={serial.baud}
+              onChange={(event) => serial.setBaud(event.target.value)}
+              options={baudRateFixtures.map((baud) => ({
+                value: String(baud),
+                label: formatNumber(baud),
+              }))}
               disabled={connection !== 'disconnected'}
               className="w-36"
             />
             {connection === 'connected' ? (
-              <Button variant="secondary" onClick={disconnect} className="mb-px">
+              <Button
+                variant="secondary"
+                disabled={cycleActive}
+                title={cycleActive ? t.reading.disconnectLocked : undefined}
+                onClick={disconnect}
+                className="mb-px"
+              >
                 <Unplug aria-hidden className="size-4" />
                 {t.connection.disconnect}
               </Button>
@@ -252,7 +238,7 @@ export function MaintenancePage() {
             <div className="ml-auto flex items-center gap-2">
               <Button
                 variant="secondary"
-                disabled={connection !== 'connected'}
+                disabled={!canStart}
                 onClick={startProcess}
               >
                 <Play aria-hidden className="size-4" />
@@ -260,7 +246,7 @@ export function MaintenancePage() {
               </Button>
               <Button
                 variant="danger"
-                disabled={connection !== 'connected'}
+                disabled={!canStop}
                 onClick={() => setStopConfirm(true)}
               >
                 <Square aria-hidden className="size-4" />
@@ -307,7 +293,7 @@ export function MaintenancePage() {
               ref={scrollRef}
               role="log"
               aria-label={t.maintenance.consoleLabel}
-              className="h-[340px] overflow-y-auto px-4 py-3 font-mono text-[12.5px] leading-relaxed"
+              className="h-[calc(100vh-355px)] min-h-[420px] overflow-y-auto px-4 py-3 font-mono text-[12.5px] leading-relaxed"
             >
               {visibleLines.length === 0 ? (
                 <div className="flex h-full items-center justify-center">
@@ -382,7 +368,7 @@ export function MaintenancePage() {
                 variant="secondary"
                 size="sm"
                 disabled={lines.length === 0}
-                onClick={() => setLines([])}
+                onClick={() => dispatch({ type: 'CLEAR_CONSOLE' })}
               >
                 <Eraser aria-hidden className="size-4" />
                 {t.maintenance.clear}
@@ -391,9 +377,15 @@ export function MaintenancePage() {
                 <Copy aria-hidden className="size-4" />
                 {t.maintenance.copy}
               </Button>
-              <Tooltip content={t.maintenance.exportDisabled}>
-                <span tabIndex={0}>
-                  <Button type="button" variant="secondary" size="sm" disabled>
+              <Tooltip content={t.maintenance.exportLog}>
+                <span>
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    disabled={visibleLines.length === 0}
+                    onClick={() => void exportLog()}
+                  >
                     <FileDown aria-hidden className="size-4" />
                     {t.maintenance.exportLog}
                   </Button>

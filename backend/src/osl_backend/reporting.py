@@ -16,14 +16,24 @@ def _column_name(index: int) -> str:
     return result
 
 
-def write_xlsx(rows: list[dict[str, Any]], dataset: str, destination_dir: Path) -> Path:
+def write_xlsx(
+    rows: list[dict[str, Any]],
+    dataset: str,
+    destination_dir: Path,
+    *,
+    destination: Path | None = None,
+    headers: list[str] | None = None,
+) -> Path:
     """Escreve um XLSX simples e válido sem depender do Excel instalado."""
-    destination_dir.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    destination = destination_dir / f"{dataset}_{stamp}.xlsx"
-    headers = list(rows[0]) if rows else ["sem_dados"]
-    table: list[list[Any]] = [headers]
-    table.extend([[row.get(header) for header in headers] for row in rows])
+    if destination is None:
+        destination_dir.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        destination = destination_dir / f"{dataset}_{stamp}.xlsx"
+    else:
+        destination.parent.mkdir(parents=True, exist_ok=True)
+    export_headers = headers or (list(rows[0]) if rows else ["sem_dados"])
+    table: list[list[Any]] = [export_headers]
+    table.extend([[row.get(header) for header in export_headers] for row in rows])
 
     xml_rows: list[str] = []
     for row_index, values in enumerate(table, start=1):
@@ -92,11 +102,21 @@ def _pdf_escape(value: object) -> str:
     return text.encode("latin-1", errors="replace").decode("latin-1")
 
 
-def write_pdf(rows: list[dict[str, Any]], dataset: str, destination_dir: Path) -> Path:
+def write_pdf(
+    rows: list[dict[str, Any]],
+    dataset: str,
+    destination_dir: Path,
+    *,
+    destination: Path | None = None,
+    headers: list[str] | None = None,
+) -> Path:
     """Gera relatório PDF textual compacto sem runtime externo."""
-    destination_dir.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    destination = destination_dir / f"{dataset}_{stamp}.pdf"
+    if destination is None:
+        destination_dir.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        destination = destination_dir / f"{dataset}_{stamp}.pdf"
+    else:
+        destination.parent.mkdir(parents=True, exist_ok=True)
     lines = [
         f"OSLMeter3001A - {dataset}",
         f"Gerado em {datetime.now().isoformat(timespec='seconds')}",
@@ -105,10 +125,10 @@ def write_pdf(rows: list[dict[str, Any]], dataset: str, destination_dir: Path) -
     if not rows:
         lines.append("Nenhum registro encontrado.")
     else:
-        headers = list(rows[0])
-        lines.append(" | ".join(headers))
+        export_headers = headers or list(rows[0])
+        lines.append(" | ".join(export_headers))
         for row in rows[:45]:
-            lines.append(" | ".join(str(row.get(header, "")) for header in headers)[:150])
+            lines.append(" | ".join(str(row.get(header, "")) for header in export_headers)[:150])
         if len(rows) > 45:
             lines.append(f"... {len(rows) - 45} registro(s) não exibido(s) nesta página.")
 
@@ -150,4 +170,3 @@ def write_pdf(rows: list[dict[str, Any]], dataset: str, destination_dir: Path) -
     )
     destination.write_bytes(output)
     return destination
-

@@ -12,12 +12,12 @@ extraResources:
     filter:
       - "**/*"
 win:
-  # Protótipo local sem certificado: evita ferramentas de assinatura e
-  # mantém o empacotamento compatível com ambientes sem privilégio de symlink.
-  signAndEditExecutable: false
+  icon: src/renderer/public/imagens/iconeOSL.ico
   target:
     - nsis
 nsis:
+  installerIcon: src/renderer/public/imagens/iconeOSL.ico
+  uninstallerIcon: src/renderer/public/imagens/iconeOSL.ico
   oneClick: false
   perMachine: false
   allowToChangeInstallationDirectory: true

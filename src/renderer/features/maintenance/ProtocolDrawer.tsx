@@ -5,7 +5,7 @@ import { EmptyState } from '@/components/ui/EmptyState'
 import { TextField } from '@/components/ui/Field'
 import { Sheet } from '@/components/ui/Sheet'
 import { t } from '@/content/i18n'
-import { protocolCommandFixtures } from '@/mocks/fixtures'
+import { protocolCommandFixtures } from '@/lib/equipment'
 
 /** Drawer com o protocolo de comunicação e comandos pesquisáveis. */
 export function ProtocolDrawer({

@@ -4,14 +4,14 @@ import { Dialog } from '@/components/ui/Dialog'
 import { useToast } from '@/components/ui/Toast'
 import { t } from '@/content/i18n'
 
-/** Sobre: produto, fabricante, versão, manual e site (links demonstrativos). */
+/** Sobre: produto, fabricante, versão, manual e site. */
 export function AboutDialog() {
   const state = useAppState()
   const dispatch = useAppDispatch()
   const toast = useToast()
 
-  function demoLink(label: string) {
-    toast.push({ title: label, description: t.about.demoLink, tone: 'info' })
+  function openLink(label: string) {
+    toast.push({ title: label, description: t.about.unavailableLink, tone: 'info' })
   }
 
   return (
@@ -47,7 +47,7 @@ export function AboutDialog() {
 
         <div className="grid w-full grid-cols-2 gap-3">
           <button
-            onClick={() => demoLink(t.about.manual)}
+            onClick={() => openLink(t.about.manual)}
             className="flex items-center gap-3 rounded-2xl border border-stroke-subtle bg-solid px-4 py-3 text-left transition-colors duration-200 hover:border-accent/50 hover:bg-accent-soft/40"
           >
             <BookOpenText className="size-5 shrink-0 text-accent-strong" aria-hidden />
@@ -57,7 +57,7 @@ export function AboutDialog() {
             </span>
           </button>
           <button
-            onClick={() => demoLink(t.about.site)}
+            onClick={() => openLink(t.about.site)}
             className="flex items-center gap-3 rounded-2xl border border-stroke-subtle bg-solid px-4 py-3 text-left transition-colors duration-200 hover:border-accent/50 hover:bg-accent-soft/40"
           >
             <Globe className="size-5 shrink-0 text-accent-strong" aria-hidden />

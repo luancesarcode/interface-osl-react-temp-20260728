@@ -10,6 +10,8 @@ import { TextField } from '@/components/ui/Field'
 import { Tooltip } from '@/components/ui/Tooltip'
 import { useToast } from '@/components/ui/Toast'
 import { t } from '@/content/i18n'
+import { getBackendClient } from '@/lib/backendClient'
+import { buildRecentReportExport } from '@/lib/export'
 import { formatDateTime, formatDose } from '@/lib/format'
 import type { DoseRecord } from '@/types/ui'
 
@@ -54,18 +56,43 @@ export function RecentResultsTable() {
   const state = useAppState()
   const dispatch = useAppDispatch()
   const toast = useToast()
+  const backend = getBackendClient()
   const [search, setSearch] = useState('')
+  const [reporting, setReporting] = useState(false)
 
   const filtered = useMemo(() => {
-    const term = search.trim()
+    const term = search.trim().toLowerCase()
     if (!term) return state.recentResults
-    return state.recentResults.filter((row) => row.dosimeterId.includes(term))
+    return state.recentResults.filter((row) => row.dosimeterId.toLowerCase().includes(term))
   }, [state.recentResults, search])
 
   const hasAny = state.recentResults.length > 0
+  const hasFiltered = filtered.length > 0
+
+  async function generateReport() {
+    if (!backend || !hasFiltered || reporting) return
+    setReporting(true)
+    try {
+      const result = await backend.exportRecords('readings', 'pdf', buildRecentReportExport(filtered))
+      if (result.canceled) return
+      toast.push({
+        title: t.reading.reportGenerated,
+        description: result.path,
+        tone: 'success',
+      })
+    } catch (error) {
+      toast.push({
+        title: t.reading.reportFailed,
+        description: error instanceof Error ? error.message : String(error),
+        tone: 'danger',
+      })
+    } finally {
+      setReporting(false)
+    }
+  }
 
   return (
-    <SolidSurface className="flex min-h-0 flex-col overflow-hidden">
+    <SolidSurface className="flex min-h-0 flex-col overflow-visible">
       <div className="flex flex-wrap items-center gap-2.5 border-b border-stroke-subtle px-4 py-3">
         <h2 className="mr-auto text-[15px] font-semibold text-ink">{t.reading.recentResults}</h2>
         <div className="relative w-44">
@@ -93,9 +120,15 @@ export function RecentResultsTable() {
             <Eraser aria-hidden />
           </IconButton>
         </Tooltip>
-        <Tooltip content={t.reading.reportDisabled}>
-          <span tabIndex={0}>
-            <Button variant="secondary" size="sm" disabled>
+        <Tooltip content={t.reading.report}>
+          <span>
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={!backend || !hasFiltered}
+              loading={reporting}
+              onClick={() => void generateReport()}
+            >
               <FileText aria-hidden className="size-4" />
               {t.reading.report}
             </Button>

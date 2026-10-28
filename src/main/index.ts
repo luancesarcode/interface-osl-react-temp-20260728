@@ -1,4 +1,5 @@
-import { app, BrowserWindow, ipcMain } from 'electron'
+import { app, BrowserWindow, dialog, ipcMain } from 'electron'
+import { writeFile } from 'node:fs/promises'
 import path from 'path'
 import type { BackendEvent } from '../shared/backend-contract'
 import { BackendProcess } from './backendProcess'
@@ -6,13 +7,24 @@ import { BackendProcess } from './backendProcess'
 let mainWindow: BrowserWindow | null = null
 const allowedBackendMethods = new Set([
   'system.get_status',
-  'system.set_mode',
   'serial.list_ports',
-  'serial.connect',
-  'serial.disconnect',
+  'equipment.connect',
+  'equipment.disconnect',
   'settings.get',
   'settings.update',
+  'auth.status',
   'auth.login',
+  'auth.verify_mfa',
+  'auth.logout',
+  'auth.change_password',
+  'users.list',
+  'users.create',
+  'users.update',
+  'users.reset_password',
+  'rad.status',
+  'rad.sync_now',
+  'rad.configure',
+  'rad.unlink',
   'cycle.start',
   'cycle.stop',
   'cycle.confirm_barcode',
@@ -25,9 +37,6 @@ const allowedBackendMethods = new Set([
   'export.xlsx',
   'export.pdf',
   'backup.create',
-  'demo.list_scenarios',
-  'demo.set_scenario',
-  'demo.reset',
 ])
 
 function forwardBackendEvent(event: BackendEvent) {
@@ -38,6 +47,26 @@ function forwardBackendEvent(event: BackendEvent) {
 
 const backend = new BackendProcess(forwardBackendEvent)
 
+function exportDatasetFileName(dataset: string, format: 'xlsx' | 'pdf'): string {
+  const safeDataset = dataset.replace(/[^a-zA-Z0-9_-]+/g, '_') || 'exportacao'
+  const stamp = new Date()
+    .toISOString()
+    .replace(/[-:]/g, '')
+    .replace(/\.\d{3}Z$/, '')
+    .replace('T', '_')
+  return `${safeDataset}_${stamp}.${format}`
+}
+
+function ensureExportExtension(filePath: string, format: 'xlsx' | 'pdf'): string {
+  const extension = `.${format}`
+  return filePath.toLowerCase().endsWith(extension) ? filePath : `${filePath}${extension}`
+}
+
+function ensureLogExtension(filePath: string): string {
+  const lower = filePath.toLowerCase()
+  return lower.endsWith('.log') || lower.endsWith('.txt') ? filePath : `${filePath}.log`
+}
+
 function createWindow() {
   mainWindow = new BrowserWindow({
     width: 1366,
@@ -47,6 +76,7 @@ function createWindow() {
     frame: false,
     show: false,
     backgroundColor: '#0b111a',
+    icon: path.join(__dirname, '../../dist/imagens/iconeOSL.ico'),
     webPreferences: {
       preload: path.join(__dirname, '../preload/index.js'),
       contextIsolation: true,
@@ -82,6 +112,35 @@ ipcMain.on('window:toggle-maximize', () => {
 })
 ipcMain.on('window:close', () => mainWindow?.close())
 
+ipcMain.handle('file:save-text', async (_event, options: unknown) => {
+  if (
+    typeof options !== 'object' ||
+    options === null ||
+    Array.isArray(options) ||
+    typeof (options as { filename?: unknown }).filename !== 'string' ||
+    typeof (options as { content?: unknown }).content !== 'string'
+  ) {
+    throw new Error('Conteúdo de arquivo inválido.')
+  }
+  if (!mainWindow) throw new Error('Janela principal indisponível.')
+
+  const { filename, content } = options as { filename: string; content: string }
+  const safeFilename = filename.replace(/[<>:"/\\|?*\x00-\x1F]/g, '_') || 'oslmeter.log'
+  const result = await dialog.showSaveDialog(mainWindow, {
+    title: 'Exportar log serial',
+    defaultPath: path.join(app.getPath('downloads'), safeFilename),
+    filters: [{ name: 'Arquivo de log', extensions: ['log', 'txt'] }],
+    properties: ['createDirectory', 'showOverwriteConfirmation'],
+  })
+  if (result.canceled || !result.filePath) {
+    return { canceled: true, path: '' }
+  }
+
+  const destination = ensureLogExtension(result.filePath)
+  await writeFile(destination, content, 'utf8')
+  return { canceled: false, path: destination }
+})
+
 ipcMain.handle(
   'backend:request',
   async (_event, method: unknown, params: unknown) => {
@@ -91,7 +150,33 @@ ipcMain.handle(
     if (params !== undefined && (typeof params !== 'object' || params === null || Array.isArray(params))) {
       throw new Error('Parâmetros inválidos.')
     }
-    return backend.request(method, (params ?? {}) as Record<string, unknown>)
+    const requestParams = (params ?? {}) as Record<string, unknown>
+
+    if (method === 'export.xlsx' || method === 'export.pdf') {
+      const format = method === 'export.pdf' ? 'pdf' : 'xlsx'
+      const dataset = typeof requestParams.dataset === 'string' ? requestParams.dataset : 'readings'
+      if (!mainWindow) throw new Error('Janela principal indisponível.')
+      const result = await dialog.showSaveDialog(mainWindow, {
+        title: format === 'pdf' ? 'Salvar relatório' : 'Exportar tabela',
+        defaultPath: path.join(app.getPath('downloads'), exportDatasetFileName(dataset, format)),
+        filters:
+          format === 'pdf'
+            ? [{ name: 'Documento PDF', extensions: ['pdf'] }]
+            : [{ name: 'Planilha Excel', extensions: ['xlsx'] }],
+        properties: ['createDirectory', 'showOverwriteConfirmation'],
+      })
+
+      if (result.canceled || !result.filePath) {
+        return { canceled: true, path: '', format }
+      }
+
+      return backend.request(method, {
+        ...requestParams,
+        destination: ensureExportExtension(result.filePath, format),
+      })
+    }
+
+    return backend.request(method, requestParams)
   },
 )
 

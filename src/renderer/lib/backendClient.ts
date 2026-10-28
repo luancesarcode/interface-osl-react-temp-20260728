@@ -1,8 +1,46 @@
-import type { OslBackendApi } from '../../shared/backend-contract'
+import { t } from '@/content/i18n'
+import { ptBR } from '@/content/pt-BR'
+import type { LoginWarning, OslBackendApi } from '../../shared/backend-contract'
 import type { BackgroundRecord, DoseRecord, Dosimeter, Reader } from '@/types/ui'
 
 export function getBackendClient(): OslBackendApi | null {
   return window.electronAPI?.backend ?? null
+}
+
+/*
+ * O Electron entrega erros do ipcMain como
+ * "Error invoking remote method 'backend:request': CODIGO: mensagem".
+ * O backend define o nome do erro com o código da falha (ex.: AUTH_REQUIRED).
+ */
+const REMOTE_PREFIX = /^Error invoking remote method '[^']+':\s*/
+const CODED_MESSAGE = /^(?:Error:\s*)?([A-Z][A-Z0-9_]{2,}):\s*([\s\S]*)$/
+
+function parseBackendError(error: unknown): { code: string | null; message: string } {
+  const raw = error instanceof Error ? error.message : String(error)
+  const text = raw.replace(REMOTE_PREFIX, '')
+  const named = error instanceof Error && /^[A-Z][A-Z0-9_]{2,}$/.test(error.name) ? error.name : null
+  const match = CODED_MESSAGE.exec(text)
+  if (match) return { code: match[1], message: match[2].trim() }
+  return { code: named, message: text.replace(/^Error:\s*/, '').trim() }
+}
+
+export function backendErrorCode(error: unknown): string | null {
+  return parseBackendError(error).code
+}
+
+/** Mensagem no idioma da interface quando o código é conhecido; senão, a do backend. */
+export function localizedBackendError(error: unknown): string {
+  const { code, message } = parseBackendError(error)
+  const known = t.auth.errors as unknown as Record<string, string | undefined>
+  return (code && code in ptBR.auth.errors && known[code]) || message
+}
+
+export function localizedWarning(warning: LoginWarning): string {
+  const known = t.auth.warnings as unknown as Record<string, string | undefined>
+  const text = warning.code in ptBR.auth.warnings ? known[warning.code] : undefined
+  if (!text) return warning.message
+  // Falha de vínculo traz o motivo informado pela API.
+  return warning.code === 'RAD_LINK_FAILED' ? `${text} ${warning.message}` : text
 }
 
 export function toDoseRecord(value: Record<string, unknown>): DoseRecord {

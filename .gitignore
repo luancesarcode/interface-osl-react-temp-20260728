@@ -5,10 +5,17 @@ release/
 backend/build/
 backend/dist/
 .runtime/
+.runtime-test/
 __pycache__/
 *.pyc
 *.log
 .DS_Store
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+coverage/
+.pio/
 
 # Dependencias, ambientes e artefatos gerados em subprojetos
 **/node_modules/
@@ -32,3 +39,4 @@ __pycache__/
 **/bench_output/
 **/_validacao/
 **/build-serial-compat/
+scripts/shots/

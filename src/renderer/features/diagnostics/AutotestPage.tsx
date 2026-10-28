@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Cable, HeartPulse, RotateCcw, Unplug } from 'lucide-react'
 import { useAppDispatch, useAppState } from '@/app/store'
 import { ConnectionBadge } from '@/components/domain/ConnectionBadge'
@@ -8,15 +8,14 @@ import { Button } from '@/components/ui/Button'
 import { Select } from '@/components/ui/Select'
 import { GlassSurface } from '@/components/ui/Surface'
 import { t } from '@/content/i18n'
-import { formatNumber } from '@/lib/format'
 import { getBackendClient } from '@/lib/backendClient'
+import { formatNumber } from '@/lib/format'
+import { useSerialConnection } from '@/lib/serialConnection'
 import {
   baudRateFixtures,
-  diagnosticOutcomeFixtures,
   pendingDiagnosticFixtures,
-  portFixtures,
-} from '@/mocks/fixtures'
-import type { ConnectionStatus, DiagnosticResult } from '@/types/ui'
+} from '@/lib/equipment'
+import type { DiagnosticResult } from '@/types/ui'
 import { DiagnosticCard } from './DiagnosticCard'
 
 type Phase = 'idle' | 'running' | 'done'
@@ -33,33 +32,15 @@ export function AutotestPage() {
   ]
   const appState = useAppState()
   const dispatch = useAppDispatch()
-  const { autotestOutcome } = appState
   const backend = getBackendClient()
-  const [port, setPort] = useState('COM54')
-  const [ports, setPorts] = useState(portFixtures)
-  const [baud, setBaud] = useState('115200')
-  const [visualConnection, setVisualConnection] = useState<ConnectionStatus>('disconnected')
-  const connection = backend ? appState.connection : visualConnection
+  const serial = useSerialConnection()
+  const connection = appState.connection
   const [phase, setPhase] = useState<Phase>('idle')
   const [activeStep, setActiveStep] = useState(0)
   const [results, setResults] = useState<DiagnosticResult[]>(pendingDiagnosticFixtures())
-  const timers = useRef<number[]>([])
-
-  useEffect(() => {
-    return () => {
-      timers.current.forEach((timer) => window.clearTimeout(timer))
-    }
-  }, [])
 
   useEffect(() => {
     if (!backend) return
-    void backend.listPorts().then((result) => {
-      const detected = result.items.map((item) => item.device)
-      if (detected.length) {
-        setPorts(detected)
-        setPort(detected[0])
-      }
-    })
     return backend.onEvent((event) => {
       if (event.name !== 'autotest.updated') return
       const nextResults = Array.isArray(event.data.results)
@@ -79,27 +60,12 @@ export function AutotestPage() {
     })
   }, [backend])
 
-  function schedule(fn: () => void, delay: number) {
-    timers.current.push(window.setTimeout(fn, delay))
-  }
-
   function connect() {
-    if (backend) {
-      dispatch({ type: 'CONNECT', port, baud: Number(baud) })
-      return
-    }
-    setVisualConnection('connecting')
-    schedule(() => setVisualConnection('connected'), 1200)
+    dispatch({ type: 'CONNECT', ...serial.options })
   }
 
   function disconnect() {
-    timers.current.forEach((timer) => window.clearTimeout(timer))
-    timers.current = []
-    if (backend) {
-      dispatch({ type: 'DISCONNECT' })
-    } else {
-      setVisualConnection('disconnected')
-    }
+    dispatch({ type: 'DISCONNECT' })
     setPhase('idle')
     setActiveStep(0)
     setResults(pendingDiagnosticFixtures())
@@ -111,35 +77,7 @@ export function AutotestPage() {
       setActiveStep(0)
       setResults(pendingDiagnosticFixtures())
       void backend.startAutotest().catch(() => setPhase('idle'))
-      return
     }
-    const outcome = diagnosticOutcomeFixtures()[autotestOutcome].map((item) => ({ ...item }))
-    setPhase('running')
-    setActiveStep(0)
-    setResults(pendingDiagnosticFixtures())
-
-    // Etapa 0: preparação. Etapas 1–5: um diagnóstico por vez. Etapa 6: conclusão.
-    let elapsed = 700
-    schedule(() => setActiveStep(1), elapsed)
-
-    outcome.forEach((item, index) => {
-      schedule(() => {
-        setResults((current) =>
-          current.map((entry) => (entry.key === item.key ? { ...entry, status: 'running' } : entry)),
-        )
-        setActiveStep(index + 1)
-      }, elapsed)
-      elapsed += 1100
-      schedule(() => {
-        setResults((current) =>
-          current.map((entry) => (entry.key === item.key ? { ...item } : entry)),
-        )
-      }, elapsed)
-      elapsed += 150
-    })
-
-    schedule(() => setActiveStep(6), elapsed)
-    schedule(() => setPhase('done'), elapsed + 500)
   }
 
   const hasFail = results.some((r) => r.status === 'fail')
@@ -157,18 +95,21 @@ export function AutotestPage() {
       {/* Faixa de conexão */}
       <GlassSurface className="flex flex-wrap items-end gap-3 rounded-2xl px-4 py-3.5">
         <Select
-          label={t.autotest.port}
-          value={port}
-          onChange={(event) => setPort(event.target.value)}
-          options={(appState.backendMode === 'demo' ? ['SIMULADOR_INTERNO'] : ports).map((p) => ({ value: p, label: p }))}
+          label={t.connection.port}
+          value={serial.port}
+          onChange={(event) => serial.setPort(event.target.value)}
+          options={serial.ports.map((port) => ({ value: port, label: port }))}
           disabled={connection !== 'disconnected'}
           className="w-32"
         />
         <Select
-          label={t.autotest.baudRate}
-          value={baud}
-          onChange={(event) => setBaud(event.target.value)}
-          options={baudRateFixtures.map((b) => ({ value: String(b), label: formatNumber(b) }))}
+          label={t.connection.baudRate}
+          value={serial.baud}
+          onChange={(event) => serial.setBaud(event.target.value)}
+          options={baudRateFixtures.map((baud) => ({
+            value: String(baud),
+            label: formatNumber(baud),
+          }))}
           disabled={connection !== 'disconnected'}
           className="w-36"
         />
@@ -196,7 +137,7 @@ export function AutotestPage() {
           ) : (
             <Button
               variant="primary"
-              disabled={connection !== 'connected'}
+              disabled={!backend || connection !== 'connected'}
               title={connection !== 'connected' ? t.autotest.connectFirst : undefined}
               onClick={start}
             >

@@ -2,11 +2,11 @@ import { useMemo, useState } from 'react'
 import {
   AlertTriangle,
   Cable,
+  Gauge,
   Play,
   ScanBarcode,
   Square,
   Unplug,
-  Volume2,
   XCircle,
 } from 'lucide-react'
 import { useAppDispatch, useAppState } from '@/app/store'
@@ -14,7 +14,7 @@ import {
   COMPLETED_STAGES,
   ERROR_STAGES,
   RUNNING_STAGES,
-  stageMeta,
+  stageStep,
 } from '@/app/readingMachine'
 import { ConnectionBadge } from '@/components/domain/ConnectionBadge'
 import { ProcessStepper } from '@/components/domain/ProcessStepper'
@@ -22,12 +22,13 @@ import { PageHeader } from '@/components/layout/PageHeader'
 import { Button } from '@/components/ui/Button'
 import { Dialog } from '@/components/ui/Dialog'
 import { TextField } from '@/components/ui/Field'
+import { Select } from '@/components/ui/Select'
 import { SegmentedControl } from '@/components/ui/SegmentedControl'
 import { GlassSurface } from '@/components/ui/Surface'
-import { Switch } from '@/components/ui/Switch'
 import { t } from '@/content/i18n'
-import { calculateCountsFromDoseMsv, DEFAULT_BASELINE_COUNTS } from '@/lib/dose'
-import { dosimeterFixtures, readerFixtures } from '@/mocks/fixtures'
+import { formatNumber } from '@/lib/format'
+import { useSerialConnection } from '@/lib/serialConnection'
+import { baudRateFixtures } from '@/lib/equipment'
 import type { ReadingMode } from '@/types/ui'
 import { DoseMetric } from './DoseMetric'
 import { ReaderIllustration } from './ReaderIllustration'
@@ -45,6 +46,7 @@ export function ReadingPage() {
   ]
   const state = useAppState()
   const dispatch = useAppDispatch()
+  const serial = useSerialConnection()
   const [stopConfirmOpen, setStopConfirmOpen] = useState(false)
 
   const { connection, readingStage: stage, mode } = state
@@ -64,113 +66,137 @@ export function ReadingPage() {
     () => `${stageInfo.title}. ${stageInfo.message}`,
     [stageInfo],
   )
-  const dosimeter =
-    dosimeterFixtures.find((item) => item.id === state.barcode) ?? dosimeterFixtures[0]
-  const reader = readerFixtures.find((item) => item.active) ?? readerFixtures[0]
   const measurementUnit = mode === 'calibration' ? 'contagens' : 'mSv'
   const hp10DisplayValue =
     mode === 'calibration' && state.dose.hp10Msv !== null
-      ? state.dose.hp10Counts ?? calculateCountsFromDoseMsv(
-          state.dose.hp10Msv,
-          DEFAULT_BASELINE_COUNTS,
-          dosimeter.eccHp10,
-          reader.rcf,
-        )
+      ? state.dose.hp10Counts ?? null
       : state.dose.hp10Msv
   const hp007DisplayValue =
     mode === 'calibration' && state.dose.hp007Msv !== null
-      ? state.dose.hp007Counts ?? calculateCountsFromDoseMsv(
-          state.dose.hp007Msv,
-          DEFAULT_BASELINE_COUNTS,
-          dosimeter.eccHp007,
-          reader.rcf,
-        )
+      ? state.dose.hp007Counts ?? null
       : state.dose.hp007Msv
 
   return (
-    <div className="mx-auto flex max-w-[1500px] flex-col gap-4 p-4 xl:p-5">
+    <div className="mx-auto flex max-w-[1500px] flex-col gap-5 p-4 xl:p-5">
       <PageHeader
         title={t.reading.title}
         subtitle={t.reading.subtitle}
-        actions={
-          <>
-            <ConnectionBadge status={connection} />
+        actions={<ConnectionBadge status={connection} />}
+      />
+
+      {state.backendError ? (
+        <div
+          role="alert"
+          className="flex items-start gap-3 rounded-2xl border border-danger/40 bg-danger-soft px-4 py-3 text-sm font-medium text-danger"
+        >
+          <XCircle className="mt-0.5 size-5 shrink-0" aria-hidden />
+          <span>{state.backendError}</span>
+        </div>
+      ) : null}
+
+      {/* Barra operacional compacta, coerente com a tela de Manutenção. */}
+      <GlassSurface className="overflow-hidden rounded-2xl">
+        <div className="flex flex-wrap items-end gap-3 px-4 py-3.5">
+          <Select
+            label={t.connection.port}
+            value={serial.port}
+            onChange={(event) => serial.setPort(event.target.value)}
+            options={serial.ports.map((port) => ({ value: port, label: port }))}
+            disabled={connection !== 'disconnected'}
+            className="w-32"
+          />
+          <Select
+            label={t.connection.baudRate}
+            value={serial.baud}
+            onChange={(event) => serial.setBaud(event.target.value)}
+            options={baudRateFixtures.map((baud) => ({
+              value: String(baud),
+              label: formatNumber(baud),
+            }))}
+            disabled={connection !== 'disconnected'}
+            className="w-36"
+          />
+
+          {connected ? (
+            <Button
+              variant="secondary"
+              disabled={cycleBusy}
+              title={cycleBusy ? t.reading.disconnectLocked : undefined}
+              onClick={() => dispatch({ type: 'DISCONNECT' })}
+              className="mb-px"
+            >
+              <Unplug aria-hidden className="size-4" />
+              {t.connection.disconnect}
+            </Button>
+          ) : (
+            <Button
+              variant="primary"
+              loading={connection === 'connecting'}
+              onClick={() => dispatch({ type: 'CONNECT', ...serial.options })}
+              className="mb-px"
+            >
+              <Cable aria-hidden className="size-4" />
+              {t.connection.connect}
+            </Button>
+          )}
+
+          <div className="hidden h-10 w-px self-end bg-stroke-subtle xl:block" aria-hidden />
+
+          <div className="flex flex-col gap-1">
+            <span className="flex items-center gap-1.5 text-[11px] font-semibold text-ink-muted">
+              <Gauge className="size-4" aria-hidden />
+              {t.reading.modeLabel}
+            </span>
             <SegmentedControl<ReadingMode>
               label={t.reading.modeLabel}
               value={mode}
               onChange={(value) => dispatch({ type: 'SET_MODE', mode: value })}
               disabled={cycleBusy}
+              size="sm"
               options={[
                 { value: 'automatic', label: t.reading.modes.automatic },
                 { value: 'calibration', label: t.reading.modes.calibration },
                 { value: 'erase', label: t.reading.modes.erase },
               ]}
             />
-            {connected ? (
-              <Button
-                variant="secondary"
-                disabled={cycleBusy}
-                title={cycleBusy ? t.reading.disconnectLocked : undefined}
-                onClick={() => dispatch({ type: 'DISCONNECT' })}
-              >
-                <Unplug aria-hidden className="size-4" />
-                {t.connection.disconnect}
-              </Button>
-            ) : (
-              <Button
-                variant="primary"
-                loading={connection === 'connecting'}
-                onClick={() => dispatch({ type: 'CONNECT' })}
-              >
-                <Cable aria-hidden className="size-4" />
-                {t.connection.connect}
-              </Button>
-            )}
-          </>
-        }
-      />
+          </div>
 
-      {/* Barra de comandos do ciclo */}
-      <GlassSurface className="flex flex-wrap items-center gap-3 rounded-2xl px-4 py-2">
-        <Button
-          variant="primary"
-          size="lg"
-          disabled={!canStart}
-          onClick={() => dispatch({ type: 'START_CYCLE' })}
-        >
-          <Play aria-hidden className="size-4.5" />
-          {t.reading.start}
-        </Button>
-        <Button
-          variant="danger-ghost"
-          size="lg"
-          disabled={!canStop}
-          onClick={() => setStopConfirmOpen(true)}
-        >
-          <Square aria-hidden className="size-4" />
-          {t.reading.stop}
-        </Button>
-        <div className="ml-auto flex items-center gap-2.5">
-          <Switch
-            checked={state.soundEnabled}
-            onChange={() => dispatch({ type: 'TOGGLE_SOUND' })}
-            label={t.nav.sound}
-          />
-          <span className="flex items-center gap-1.5 text-sm text-ink-muted">
-            <Volume2 className="size-4" aria-hidden />
-            {t.nav.sound}
-          </span>
+          <div className="ml-auto flex items-center gap-2">
+            <Button
+              variant="primary"
+              disabled={!canStart}
+              onClick={() => dispatch({ type: 'START_CYCLE' })}
+              className="min-w-28 shadow-[0_8px_24px_rgba(20,121,255,0.16)]"
+            >
+              <Play aria-hidden className="size-4" />
+              {t.reading.start}
+            </Button>
+            <Button
+              variant="danger"
+              disabled={!canStop}
+              onClick={() => setStopConfirmOpen(true)}
+              className="min-w-24"
+            >
+              <Square aria-hidden className="size-4" />
+              {t.reading.stop}
+            </Button>
+          </div>
         </div>
-        {stopping ? (
-          <p role="status" className="flex w-full items-center gap-2 text-sm font-medium text-warning">
-            <AlertTriangle className="size-4 shrink-0" aria-hidden />
-            {t.reading.waitCycleEnd}
-          </p>
-        ) : state.stopNotice && stage === 'idle' ? (
-          <p role="status" className="flex w-full items-center gap-2 text-sm font-medium text-info">
-            <AlertTriangle className="size-4 shrink-0" aria-hidden />
-            {t.reading.interrupted}
-          </p>
+
+        {stopping || (state.stopNotice && stage === 'idle') ? (
+          <div className="border-t border-stroke-subtle bg-solid-subtle/35 px-4 py-2.5">
+          {stopping ? (
+              <p role="status" className="flex items-center gap-2 text-sm font-medium text-warning">
+              <AlertTriangle className="size-4 shrink-0" aria-hidden />
+              {t.reading.waitCycleEnd}
+            </p>
+            ) : (
+              <p role="status" className="flex items-center gap-2 text-sm font-medium text-info">
+              <AlertTriangle className="size-4 shrink-0" aria-hidden />
+              {t.reading.interrupted}
+            </p>
+            )}
+          </div>
         ) : null}
       </GlassSurface>
 
@@ -196,7 +222,7 @@ export function ReadingPage() {
 
               <ProcessStepper
                 steps={stepLabels}
-                activeStep={stageMeta[stage].step}
+                activeStep={stageStep[stage]}
                 status={stepperStatus}
                 label={t.reading.cycleProgress}
               />
@@ -236,7 +262,7 @@ export function ReadingPage() {
                   />
                   <p id="barcode-icon" className="mt-2 flex items-center gap-1.5 text-xs text-ink-muted">
                     <ScanBarcode className="size-4" aria-hidden />
-                    {t.reading.demoNote}
+                    {t.reading.equipmentNote}
                   </p>
                 </div>
               </div>

@@ -48,7 +48,7 @@ class EquipmentTransport(ABC):
     def is_open(self) -> bool: ...
 
 
-class DemoTransport(EquipmentTransport):
+class SimulatorTransport(EquipmentTransport):
     def __init__(
         self,
         on_data: DataCallback,
@@ -146,4 +146,3 @@ class SerialTransport(EquipmentTransport):
                 return
             if data:
                 self.on_data(data)
-

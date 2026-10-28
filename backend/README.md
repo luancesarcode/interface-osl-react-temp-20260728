@@ -1,37 +1,57 @@
-# Backend Python
+# Backend Python do OSLMeter3001A
 
-O backend é um sidecar local sem servidor HTTP. Cada linha de `stdin` contém uma requisição JSON-RPC 2.0 e cada linha de `stdout` contém uma resposta ou evento. Logs nunca são enviados em `stdout`.
+Sidecar local responsável pelo protocolo serial, ciclos, cálculo, autoteste,
+manutenção, SQLite, backups e exportações. O canal com o Electron é JSON-RPC
+2.0 em `stdin/stdout`, uma mensagem UTF-8 por linha.
 
-## Execução isolada
+## Execução serial
 
 ```powershell
 $env:PYTHONPATH = "backend\src"
-python -u -m osl_backend --data-dir .runtime --mode demo
+python -u -m osl_backend --data-dir .runtime --transport serial --port COM7
 ```
 
-Primeira mensagem:
+`serial` é o transporte padrão. O processo inicia desconectado e só muda para
+conectado após `equipment.connect` abrir a porta e receber o frame de
+identificação da leitora. A ausência de resposta gera
+`EQUIPMENT_HANDSHAKE_TIMEOUT`.
+
+O Electron sempre inicia este modo. O transporte de memória `simulator` é
+mantido exclusivamente como apoio determinístico aos testes automatizados; a
+aplicação empacotada não o seleciona nem expõe seus comandos.
+
+Primeiro evento:
 
 ```json
-{"jsonrpc":"2.0","method":"event","params":{"name":"backend.ready","data":{"api_version":"1.0"}}}
+{"jsonrpc":"2.0","method":"event","params":{"name":"backend.ready","data":{"api_version":"1.0","transport":"serial"}}}
 ```
 
-Exemplo de requisição:
+## Métodos RPC expostos pelo Electron
 
-```json
-{"jsonrpc":"2.0","id":1,"method":"system.get_status","params":{}}
-```
-
-## Métodos
+Sem login, só `system.get_status`, `auth.status`, `auth.login`, `auth.verify_mfa`,
+`auth.logout` e `cycle.stop` respondem; os demais exigem sessão, e os
+administrativos exigem perfil de administrador (`ADMIN_METHODS` em `service.py`).
 
 ```text
 system.get_status
-system.set_mode
 serial.list_ports
-serial.connect
-serial.disconnect
+equipment.connect
+equipment.disconnect
 settings.get
 settings.update
+auth.status
 auth.login
+auth.verify_mfa
+auth.logout
+auth.change_password
+users.list
+users.create
+users.update
+users.reset_password
+rad.status
+rad.sync_now
+rad.configure
+rad.unlink
 cycle.start
 cycle.stop
 cycle.confirm_barcode
@@ -44,34 +64,19 @@ records.delete
 export.xlsx
 export.pdf
 backup.create
-demo.list_scenarios
-demo.set_scenario
-demo.reset
 ```
 
-## Serial
+## Organização
 
-O driver reproduz o comportamento confirmado na interface Kivy:
-
-- 115200 baud;
-- 8 bits;
-- sem paridade;
-- 1 stop bit;
-- sem flow control;
-- timeout de leitura de 50 ms;
-- frames ASCII terminados em `&`;
-- configuração inicial `#S1%M1G4L03000P4Z05000Q4&`.
-
-Também são aceitos os comandos técnicos:
-
-```text
-#S1%SC1001&  leitura técnica
-#S1%SC1010&  parada técnica
-#S1%SC1011&  zeramento técnico
-#S1%SC1100&  LED técnico
-```
-
-O parser aceita frames fragmentados, concatenados e ruído entre frames.
+- `service.py`: contrato RPC e orquestração;
+- `protocol.py`: parser incremental e frames do OSLMeter;
+- `transport.py`: porta serial e transporte determinístico de teste;
+- `simulator.py`: motor usado pelo equipamento Tkinter e pelos testes;
+- `database.py`: esquema, migração, CRUD, contas, fila de sincronização e backup;
+- `auth.py`: sessão, permissões, login local/RAD/offline e sincronização com a API RAD
+  (veja [docs/AUTENTICACAO.md](../docs/AUTENTICACAO.md));
+- `rad_api.py` e `secret_store.py`: cliente HTTP da plataforma RAD e proteção do token;
+- `reporting.py`: exportações XLSX e PDF.
 
 ## Testes
 
@@ -79,5 +84,4 @@ O parser aceita frames fragmentados, concatenados e ruído entre frames.
 npm run test:backend
 ```
 
-Os testes usam diretórios temporários e não acessam o banco do usuário.
-
+Os testes usam diretórios temporários. Eles não alteram o banco do produto.

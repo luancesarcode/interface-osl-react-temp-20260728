@@ -9,42 +9,66 @@ import {
   type ReactNode,
 } from 'react'
 import {
-  barcodeFixtures,
-  dosimeterFixtures,
-  readerFixtures,
-  recentReadingFixtures,
-} from '@/mocks/fixtures'
-import {
-  calculateCountsFromDoseMsv,
-  DEFAULT_BASELINE_COUNTS,
-  determineReadingStatus,
-} from '@/lib/dose'
-import {
   getActiveLanguage,
   persistLanguage,
   setActiveLanguage,
 } from '@/content/i18n'
 import type {
-  AutotestOutcome,
+  ConsoleLine,
   ConnectionStatus,
   DoseRecord,
   Language,
-  ProtectedArea,
   ReadingMode,
   ReadingStage,
-  ResultsVariant,
-  ScenarioId,
   Theme,
 } from '@/types/ui'
-import {
-  doseTargets,
-  easeOutCubic,
-  nextStage,
-  round3,
-  stageMeta,
-  type CyclePlan,
-} from './readingMachine'
-import type { BackendEvent, BackendMode, BackendStatus } from '../../shared/backend-contract'
+import type {
+  AuthStatus,
+  AuthUser,
+  BackendEvent,
+  BackendStatus,
+  RadSyncStatus,
+  SessionSource,
+} from '../../shared/backend-contract'
+import { backendErrorCode, localizedBackendError } from '@/lib/backendClient'
+import { RUNNING_STAGES } from './readingMachine'
+
+/** Sessão do operador. checked=false enquanto o backend ainda não respondeu. */
+export interface AuthState {
+  checked: boolean
+  user: AuthUser | null
+  source: SessionSource | null
+  mfaPending: boolean
+  rad: RadSyncStatus | null
+  /** Motivo do último encerramento (ex.: session_expired), exibido na tela de login. */
+  endedReason: string | null
+}
+
+/** Sem Electron (Vite no navegador, catálogo visual) a interface roda em modo de prévia. */
+const PREVIEW_USER: AuthUser = {
+  username: 'preview',
+  display_name: 'Prévia',
+  role: 'admin',
+  source: 'local',
+  email: null,
+  active: true,
+  must_change_password: false,
+  last_login_at: null,
+  created_at: '',
+  updated_at: '',
+}
+
+const hasBackend = typeof window !== 'undefined' && Boolean(window.electronAPI?.backend)
+
+/** Há ciclo ou lote em andamento: sair da conta esconderia o botão Parar. */
+export function isCycleActive(state: { readingStage: ReadingStage }): boolean {
+  return state.readingStage === 'stopping' || RUNNING_STAGES.includes(state.readingStage)
+}
+
+export function isAdmin(state: { auth: AuthState }): boolean {
+  const user = state.auth.user
+  return Boolean(user && user.role === 'admin' && !user.must_change_password)
+}
 
 /* ---------------------------------- Estado ---------------------------------- */
 
@@ -66,22 +90,12 @@ export interface AppState {
   barcode: string
   dose: DoseState
   recentResults: DoseRecord[]
-  resultsVariant: ResultsVariant
-  autotestOutcome: AutotestOutcome
-  adminUnlocked: boolean
-  loginOpen: boolean
-  loginArea: ProtectedArea | null
+  consoleLines: ConsoleLine[]
+  auth: AuthState
   aboutOpen: boolean
-  scenarioId: ScenarioId
-  /** Cenário fixou o estado atual: a simulação fica pausada até ação do usuário. */
-  pinned: boolean
-  cycleCount: number
-  cyclePlan: CyclePlan
-  doseProgress: number
   stopNotice: boolean
+  automaticCompletion: { totalReadings: number } | null
   backendReady: boolean
-  backendMode: BackendMode
-  backendScenario: string
   backendError: string | null
 }
 
@@ -94,22 +108,15 @@ const initialState: AppState = {
   mode: 'automatic',
   barcode: '',
   dose: { hp10Msv: null, hp007Msv: null, channel: null },
-  recentResults: recentReadingFixtures,
-  resultsVariant: 'filled',
-  autotestOutcome: 'success',
-  adminUnlocked: false,
-  loginOpen: false,
-  loginArea: null,
+  recentResults: [],
+  consoleLines: [],
+  auth: hasBackend
+    ? { checked: false, user: null, source: null, mfaPending: false, rad: null, endedReason: null }
+    : { checked: true, user: PREVIEW_USER, source: 'local', mfaPending: false, rad: null, endedReason: null },
   aboutOpen: false,
-  scenarioId: 'operacao-normal',
-  pinned: false,
-  cycleCount: 0,
-  cyclePlan: 'ready',
-  doseProgress: 0,
   stopNotice: false,
+  automaticCompletion: null,
   backendReady: false,
-  backendMode: 'demo',
-  backendScenario: 'normal_rapido',
   backendError: null,
 }
 
@@ -120,22 +127,23 @@ type Action =
   | { type: 'SET_LANGUAGE'; language: Language }
   | { type: 'TOGGLE_SOUND' }
   | { type: 'CONNECT'; port?: string; baud?: number }
-  | { type: 'CONNECTION_READY' }
   | { type: 'DISCONNECT' }
   | { type: 'SET_MODE'; mode: ReadingMode }
   | { type: 'SET_BARCODE'; barcode: string }
   | { type: 'START_CYCLE' }
   | { type: 'STOP_CYCLE' }
   | { type: 'RESET_TO_IDLE' }
-  | { type: 'ADVANCE' }
-  | { type: 'TICK_DOSE' }
   | { type: 'CLEAR_RECENT' }
-  | { type: 'APPLY_SCENARIO'; scenario: ScenarioId }
-  | { type: 'OPEN_LOGIN'; area: ProtectedArea | null }
-  | { type: 'CLOSE_LOGIN' }
-  | { type: 'LOGIN_SUCCESS' }
+  | { type: 'CLEAR_CONSOLE' }
+  | { type: 'APPEND_CONSOLE_LINE'; line: Omit<ConsoleLine, 'id'> }
+  | { type: 'AUTH_STATUS'; status: AuthStatus }
+  | { type: 'AUTH_SIGNED_IN'; user: AuthUser; source: SessionSource }
+  | { type: 'AUTH_SIGNED_OUT'; reason?: string }
+  | { type: 'RAD_STATUS'; rad: RadSyncStatus }
+  | { type: 'LOGOUT' }
   | { type: 'OPEN_ABOUT' }
   | { type: 'CLOSE_ABOUT' }
+  | { type: 'DISMISS_AUTOMATIC_COMPLETION' }
   | { type: 'BACKEND_READY'; status: BackendStatus }
   | { type: 'BACKEND_ERROR'; message: string }
   | { type: 'BACKEND_EXITED'; message: string }
@@ -148,64 +156,15 @@ type Action =
       doseMsv: number
       stage: ReadingStage
     }
-  | { type: 'BACKEND_COMPLETED'; stage: ReadingStage; record: DoseRecord }
-  | { type: 'BACKEND_MODE_CHANGED'; mode: BackendMode }
-  | { type: 'BACKEND_SCENARIO_CHANGED'; scenario: string }
-  | { type: 'CHANGE_BACKEND_MODE'; mode: BackendMode }
-  | { type: 'CHANGE_BACKEND_SCENARIO'; scenario: string }
+  | {
+      type: 'BACKEND_COMPLETED'
+      stage: ReadingStage
+      record: DoseRecord
+      batchActive: boolean
+    }
+  | { type: 'BACKEND_BATCH_COMPLETED'; stage: ReadingStage; totalReadings: number }
 
-const DOSE_TICK_MS = 120
-
-function planForCycle(state: AppState): CyclePlan {
-  if (state.scenarioId === 'falha-mecanica') return 'mechanical'
-  if (state.scenarioId === 'timeout') return 'timeout'
-  return state.cycleCount % 3 === 2 ? 'erase' : 'ready'
-}
-
-function completedRecord(state: AppState): DoseRecord {
-  const dosimeterId = state.barcode || barcodeFixtures[0]
-  const dosimeter = dosimeterFixtures.find((item) => item.id === dosimeterId) ?? dosimeterFixtures[0]
-  const reader = readerFixtures.find((item) => item.active) ?? readerFixtures[0]
-  const hp10Msv = state.dose.hp10Msv ?? 0
-  const hp007Msv = state.dose.hp007Msv ?? 0
-  const snapshot = {
-    baselineHp10Counts: DEFAULT_BASELINE_COUNTS,
-    baselineHp007Counts: DEFAULT_BASELINE_COUNTS,
-    eccHp10: dosimeter.eccHp10,
-    eccHp007: dosimeter.eccHp007,
-    readerRcf: reader.rcf,
-  }
-  const counts = {
-    hp10Counts: calculateCountsFromDoseMsv(
-      hp10Msv,
-      snapshot.baselineHp10Counts,
-      snapshot.eccHp10,
-      snapshot.readerRcf,
-    ),
-    hp007Counts: calculateCountsFromDoseMsv(
-      hp007Msv,
-      snapshot.baselineHp007Counts,
-      snapshot.eccHp007,
-      snapshot.readerRcf,
-    ),
-  }
-
-  return {
-    id: `session-${Date.now()}`,
-    time: new Date().toISOString(),
-    dosimeterId,
-    readerId: reader.id,
-    ...counts,
-    ...snapshot,
-    hp10Msv,
-    hp007Msv,
-    status: determineReadingStatus(
-      counts,
-      snapshot.baselineHp10Counts,
-      snapshot.baselineHp007Counts,
-    ),
-  }
-}
+let consoleLineId = 100
 
 function reducer(state: AppState, action: Action): AppState {
   switch (action.type) {
@@ -218,155 +177,108 @@ function reducer(state: AppState, action: Action): AppState {
       return { ...state, soundEnabled: !state.soundEnabled }
 
     case 'CONNECT':
-      return { ...state, connection: 'connecting', pinned: false, stopNotice: false }
-    case 'CONNECTION_READY':
       return {
         ...state,
-        connection: 'connected',
-        readingStage: 'idle',
-        dose: { hp10Msv: null, hp007Msv: null, channel: null },
+        connection: 'connecting',
+        backendError: null,
+        stopNotice: false,
+        automaticCompletion: null,
       }
     case 'DISCONNECT':
       return {
         ...state,
         connection: 'disconnected',
         readingStage: 'idle',
-        pinned: true,
         barcode: '',
         dose: { hp10Msv: null, hp007Msv: null, channel: null },
         stopNotice: false,
+        automaticCompletion: null,
       }
 
     case 'SET_MODE':
       return { ...state, mode: action.mode }
     case 'SET_BARCODE':
       return { ...state, barcode: action.barcode }
-
-    case 'START_CYCLE': {
-      if (state.connection !== 'connected') return state
-      const cyclePlan = planForCycle(state)
+    case 'START_CYCLE':
       return {
         ...state,
-        readingStage: 'feeding',
-        pinned: false,
-        cyclePlan,
-        dose: { hp10Msv: null, hp007Msv: null, channel: null },
-        doseProgress: 0,
+        backendError: null,
         stopNotice: false,
+        automaticCompletion: null,
       }
-    }
-
-    case 'STOP_CYCLE': {
-      if (!stageMeta[state.readingStage].transient) return state
-      return { ...state, readingStage: 'stopping', pinned: false, stopNotice: true }
-    }
 
     case 'RESET_TO_IDLE':
       return {
         ...state,
         readingStage: 'idle',
-        pinned: true,
         stopNotice: false,
         dose: { hp10Msv: null, hp007Msv: null, channel: null },
       }
 
-    case 'ADVANCE': {
-      const next = nextStage(state.readingStage, state.cyclePlan, state.mode)
-      if (!next) return state
-
-      if (next === 'barcode') {
-        const barcode = barcodeFixtures[state.cycleCount % barcodeFixtures.length]
-        return { ...state, readingStage: next, barcode, cycleCount: state.cycleCount + 1 }
-      }
-      if (next === 'reading-hp10') {
-        return { ...state, readingStage: next, doseProgress: 0, dose: { ...state.dose, channel: 'hp10' } }
-      }
-      if (next === 'reading-hp007') {
-        const targets = doseTargets(state.barcode, state.cyclePlan)
-        return {
-          ...state,
-          readingStage: next,
-          doseProgress: 0,
-          dose: {
-            hp10Msv: targets.hp10Msv,
-            hp007Msv: state.dose.hp007Msv,
-            channel: 'hp007',
-          },
-        }
-      }
-      if (next === 'erasing' || next === 'ejecting') {
-        const targets =
-          state.mode === 'erase'
-            ? { hp10Msv: 0, hp007Msv: 0 }
-            : doseTargets(state.barcode, state.cyclePlan)
-        return {
-          ...state,
-          readingStage: next,
-          dose: {
-            hp10Msv: targets.hp10Msv,
-            hp007Msv: targets.hp007Msv,
-            channel: null,
-          },
-        }
-      }
-      if (next === 'completed-ready' || next === 'completed-erase') {
-        const record = completedRecord(state)
-        return {
-          ...state,
-          readingStage: next,
-          recentResults: [record, ...state.recentResults].slice(0, 12),
-        }
-      }
-      if (next === 'idle') {
-        return {
-          ...state,
-          readingStage: next,
-          dose: { hp10Msv: null, hp007Msv: null, channel: null },
-        }
-      }
-      return { ...state, readingStage: next }
-    }
-
-    case 'TICK_DOSE': {
-      const channel = state.dose.channel
-      if (!channel || state.mode === 'erase') return state
-      const meta = stageMeta[state.readingStage]
-      const progress = Math.min(1, state.doseProgress + DOSE_TICK_MS / meta.duration)
-      const targets = doseTargets(state.barcode, state.cyclePlan)
-      const target = channel === 'hp10' ? targets.hp10Msv : targets.hp007Msv
-      const value = round3(target * easeOutCubic(progress))
-      return {
-        ...state,
-        doseProgress: progress,
-        dose: {
-          ...state.dose,
-          [channel === 'hp10' ? 'hp10Msv' : 'hp007Msv']: value,
-        },
-      }
-    }
-
     case 'CLEAR_RECENT':
       return { ...state, recentResults: [] }
+    case 'CLEAR_CONSOLE':
+      return { ...state, consoleLines: [] }
+    case 'APPEND_CONSOLE_LINE':
+      return {
+        ...state,
+        consoleLines: [
+          ...state.consoleLines.slice(-999),
+          { ...action.line, id: `m-${consoleLineId++}` },
+        ],
+      }
 
-    case 'APPLY_SCENARIO':
-      return applyScenario(state, action.scenario)
-
-    case 'OPEN_LOGIN':
-      return { ...state, loginOpen: true, loginArea: action.area }
-    case 'CLOSE_LOGIN':
-      return { ...state, loginOpen: false }
-    case 'LOGIN_SUCCESS':
-      return { ...state, adminUnlocked: true, loginOpen: false }
+    case 'AUTH_STATUS':
+      return {
+        ...state,
+        auth: {
+          ...state.auth,
+          checked: true,
+          user: action.status.user,
+          source: action.status.source,
+          mfaPending: action.status.mfa_pending,
+          rad: action.status.rad,
+        },
+      }
+    case 'AUTH_SIGNED_IN':
+      return {
+        ...state,
+        auth: {
+          ...state.auth,
+          checked: true,
+          user: action.user,
+          source: action.source,
+          mfaPending: false,
+          endedReason: null,
+        },
+      }
+    case 'AUTH_SIGNED_OUT':
+      return {
+        ...state,
+        // O próximo usuário não vê leituras nem o console da sessão anterior.
+        recentResults: [],
+        consoleLines: [],
+        auth: {
+          ...state.auth,
+          checked: true,
+          user: null,
+          source: null,
+          mfaPending: false,
+          endedReason: action.reason ?? null,
+        },
+      }
+    case 'RAD_STATUS':
+      return { ...state, auth: { ...state.auth, rad: action.rad } }
     case 'OPEN_ABOUT':
       return { ...state, aboutOpen: true }
     case 'CLOSE_ABOUT':
       return { ...state, aboutOpen: false }
+    case 'DISMISS_AUTOMATIC_COMPLETION':
+      return { ...state, automaticCompletion: null }
     case 'BACKEND_READY':
       return {
         ...state,
         backendReady: true,
-        backendMode: action.status.mode,
-        backendScenario: action.status.scenario,
         backendError: null,
         connection: action.status.connection,
       }
@@ -382,6 +294,15 @@ function reducer(state: AppState, action: Action): AppState {
         backendError: action.message,
         connection: 'disconnected',
         readingStage: 'idle',
+        automaticCompletion: null,
+        // A sessão vive no processo do backend: ao reiniciá-lo é preciso entrar de novo.
+        auth: {
+          ...state.auth,
+          user: null,
+          source: null,
+          mfaPending: false,
+          endedReason: state.auth.user ? 'backend_restarted' : state.auth.endedReason,
+        },
       }
     case 'BACKEND_CONNECTION':
       return {
@@ -392,6 +313,7 @@ function reducer(state: AppState, action: Action): AppState {
           ? {
               readingStage: 'idle' as ReadingStage,
               dose: { hp10Msv: null, hp007Msv: null, channel: null },
+              automaticCompletion: null,
             }
           : {}),
       }
@@ -400,14 +322,12 @@ function reducer(state: AppState, action: Action): AppState {
         ...state,
         readingStage: action.stage,
         barcode: action.barcode ?? state.barcode,
-        pinned: true,
         stopNotice: action.interrupted ?? state.stopNotice,
       }
     case 'BACKEND_SAMPLE':
       return {
         ...state,
         readingStage: action.stage,
-        pinned: true,
         dose: {
           ...state.dose,
           channel: action.channel,
@@ -418,8 +338,7 @@ function reducer(state: AppState, action: Action): AppState {
     case 'BACKEND_COMPLETED':
       return {
         ...state,
-        readingStage: action.stage,
-        pinned: true,
+        readingStage: action.batchActive ? 'feeding' : action.stage,
         dose: {
           hp10Msv: action.record.hp10Msv,
           hp007Msv: action.record.hp007Msv,
@@ -432,153 +351,14 @@ function reducer(state: AppState, action: Action): AppState {
           ...state.recentResults.filter((item) => item.id !== action.record.id),
         ].slice(0, 12),
       }
-    case 'BACKEND_MODE_CHANGED':
+    case 'BACKEND_BATCH_COMPLETED':
       return {
         ...state,
-        backendMode: action.mode,
-        backendError: null,
-        connection: 'disconnected',
-        readingStage: 'idle',
+        readingStage: action.stage,
+        automaticCompletion: { totalReadings: action.totalReadings },
       }
-    case 'BACKEND_SCENARIO_CHANGED':
-      return { ...state, backendScenario: action.scenario }
-    case 'CHANGE_BACKEND_MODE':
-      return state
-    case 'CHANGE_BACKEND_SCENARIO':
-      return state
     default:
       return state
-  }
-}
-
-function applyScenario(state: AppState, scenario: ScenarioId): AppState {
-  const base: AppState = {
-    ...state,
-    scenarioId: scenario,
-    pinned: true,
-    stopNotice: false,
-  }
-  const demoBarcode = state.barcode || barcodeFixtures[1]
-
-  switch (scenario) {
-    case 'operacao-normal':
-      return {
-        ...base,
-        pinned: false,
-        connection: 'connected',
-        readingStage: 'idle',
-        resultsVariant: 'filled',
-        autotestOutcome: 'success',
-        barcode: '',
-        dose: { hp10Msv: null, hp007Msv: null, channel: null },
-      }
-    case 'desconectado':
-      return {
-        ...base,
-        connection: 'disconnected',
-        readingStage: 'idle',
-        barcode: '',
-        dose: { hp10Msv: null, hp007Msv: null, channel: null },
-      }
-    case 'conectando':
-      return { ...base, pinned: false, connection: 'connecting', readingStage: 'idle' }
-    case 'pronto':
-      return {
-        ...base,
-        connection: 'connected',
-        readingStage: 'idle',
-        dose: { hp10Msv: null, hp007Msv: null, channel: null },
-      }
-    case 'lendo-codigo':
-      return {
-        ...base,
-        connection: 'connected',
-        readingStage: 'barcode',
-        barcode: demoBarcode,
-        dose: { hp10Msv: null, hp007Msv: null, channel: null },
-      }
-    case 'lendo-hp10':
-      return {
-        ...base,
-        connection: 'connected',
-        readingStage: 'reading-hp10',
-        barcode: demoBarcode,
-        cyclePlan: 'erase',
-        dose: { hp10Msv: 1.24, hp007Msv: null, channel: 'hp10' },
-      }
-    case 'lendo-hp007':
-      return {
-        ...base,
-        connection: 'connected',
-        readingStage: 'reading-hp007',
-        barcode: demoBarcode,
-        cyclePlan: 'erase',
-        dose: { hp10Msv: 2.42, hp007Msv: 1.35, channel: 'hp007' },
-      }
-    case 'zerando':
-      return {
-        ...base,
-        connection: 'connected',
-        readingStage: 'erasing',
-        barcode: demoBarcode,
-        cyclePlan: 'erase',
-        dose: { hp10Msv: 2.42, hp007Msv: 2.78, channel: null },
-      }
-    case 'concluido-pronto':
-      return {
-        ...base,
-        connection: 'connected',
-        readingStage: 'completed-ready',
-        barcode: demoBarcode,
-        cyclePlan: 'ready',
-        dose: { hp10Msv: 0.004, hp007Msv: 0.005, channel: null },
-      }
-    case 'concluido-zerar':
-      return {
-        ...base,
-        connection: 'connected',
-        readingStage: 'completed-erase',
-        barcode: demoBarcode,
-        cyclePlan: 'erase',
-        dose: { hp10Msv: 3.26, hp007Msv: 3.88, channel: null },
-      }
-    case 'parada':
-      return {
-        ...base,
-        connection: 'connected',
-        readingStage: 'stopping',
-        barcode: demoBarcode,
-        stopNotice: true,
-        dose: { hp10Msv: 1.02, hp007Msv: null, channel: null },
-      }
-    case 'falha-mecanica':
-      return {
-        ...base,
-        connection: 'connected',
-        readingStage: 'mechanical-error',
-        barcode: demoBarcode,
-        dose: { hp10Msv: null, hp007Msv: null, channel: null },
-      }
-    case 'timeout':
-      return {
-        ...base,
-        connection: 'connected',
-        readingStage: 'timeout',
-        barcode: demoBarcode,
-        dose: { hp10Msv: 0.88, hp007Msv: null, channel: null },
-      }
-    case 'resultados-preenchidos':
-      return { ...base, resultsVariant: 'filled' }
-    case 'resultados-vazios':
-      return { ...base, resultsVariant: 'empty' }
-    case 'autoteste-aprovado':
-      return { ...base, autotestOutcome: 'success' }
-    case 'autoteste-atencao':
-      return { ...base, autotestOutcome: 'warning' }
-    case 'autoteste-falha':
-      return { ...base, autotestOutcome: 'failure' }
-    default:
-      return base
   }
 }
 
@@ -608,38 +388,37 @@ export function AppProvider({ children }: { children: ReactNode }) {
   })
   const stateRef = useRef(state)
   stateRef.current = state
-  const hasBackend = Boolean(window.electronAPI?.backend)
-
   const dispatch = useCallback<React.Dispatch<Action>>((action) => {
     const backend = window.electronAPI?.backend
     if (!backend) {
-      rawDispatch(action)
+      rawDispatch({
+        type: 'BACKEND_ERROR',
+        message: 'Backend do equipamento indisponível. Abra o aplicativo pelo Electron.',
+      })
       return
     }
 
     const reportError = (error: unknown) => {
-      rawDispatch({
-        type: 'BACKEND_ERROR',
-        message: error instanceof Error ? error.message : String(error),
-      })
+      const code = backendErrorCode(error)
+      if (code === 'AUTH_REQUIRED' || code === 'PASSWORD_CHANGE_REQUIRED') {
+        // Sessão expirada ou incompleta: a tela de login assume.
+        void backend.authStatus().then((status) => rawDispatch({ type: 'AUTH_STATUS', status }))
+        return
+      }
+      rawDispatch({ type: 'BACKEND_ERROR', message: localizedBackendError(error) })
     }
 
     switch (action.type) {
+      case 'LOGOUT':
+        void backend
+          .logout()
+          .then(() => rawDispatch({ type: 'AUTH_SIGNED_OUT', reason: 'logout' }))
+          .catch(reportError)
+        return
       case 'CONNECT':
         rawDispatch(action)
-        void backend.setMode(stateRef.current.backendMode)
-          .then(async () => {
-            if (stateRef.current.backendMode === 'demo') {
-              return backend.connect({ seed: 3001 })
-            }
-            if (action.port) {
-              return backend.connect({ port: action.port, baud: action.baud ?? 115200 })
-            }
-            const ports = await backend.listPorts()
-            const firstPort = ports.items[0]?.device
-            if (!firstPort) throw new Error('Nenhuma porta serial foi encontrada.')
-            return backend.connect({ port: firstPort, baud: action.baud ?? 115200 })
-          })
+        void backend
+          .connect({ port: action.port, baud: action.baud })
           .catch(reportError)
         return
       case 'DISCONNECT':
@@ -651,33 +430,16 @@ export function AppProvider({ children }: { children: ReactNode }) {
           .startCycle({
             mode: stateRef.current.mode,
             barcode: stateRef.current.barcode || '0080019824',
+            continuous: stateRef.current.mode === 'automatic',
           })
           .catch(reportError)
         return
       case 'STOP_CYCLE':
-        rawDispatch(action)
         void backend.stopCycle().catch(reportError)
         return
       case 'RESET_TO_IDLE':
         rawDispatch(action)
         void backend.stopCycle().catch(reportError)
-        return
-      case 'CHANGE_BACKEND_MODE':
-        void backend
-          .setMode(action.mode)
-          .then(() => rawDispatch({ type: 'BACKEND_MODE_CHANGED', mode: action.mode }))
-          .catch(reportError)
-        return
-      case 'CHANGE_BACKEND_SCENARIO':
-        void backend
-          .setScenario(action.scenario)
-          .then(() =>
-            rawDispatch({
-              type: 'BACKEND_SCENARIO_CHANGED',
-              scenario: action.scenario,
-            }),
-          )
-          .catch(reportError)
         return
       default:
         rawDispatch(action)
@@ -714,6 +476,17 @@ export function AppProvider({ children }: { children: ReactNode }) {
             status: String(data.status) as ConnectionStatus,
           })
           break
+        case 'console.line':
+          rawDispatch({
+            type: 'APPEND_CONSOLE_LINE',
+            line: {
+              time: String(data.time ?? ''),
+              type: String(data.type) as ConsoleLine['type'],
+              raw: String(data.raw ?? ''),
+              meaning: typeof data.meaning === 'string' ? data.meaning : undefined,
+            },
+          })
+          break
         case 'cycle.state_changed':
           rawDispatch({
             type: 'BACKEND_STAGE',
@@ -742,36 +515,62 @@ export function AppProvider({ children }: { children: ReactNode }) {
             type: 'BACKEND_COMPLETED',
             stage: String(data.stage) as ReadingStage,
             record,
+            batchActive: data.batch_active === true,
           })
           break
         }
+        case 'batch.completed':
+          rawDispatch({
+            type: 'BACKEND_BATCH_COMPLETED',
+            stage: String(data.stage) as ReadingStage,
+            totalReadings: Number(data.total_readings),
+          })
+          break
         case 'fault.raised':
           rawDispatch({
             type: 'BACKEND_STAGE',
             stage: String(data.stage ?? 'timeout') as ReadingStage,
           })
           break
-        case 'system.mode_changed':
-          rawDispatch({
-            type: 'BACKEND_MODE_CHANGED',
-            mode: String(data.mode) as BackendMode,
-          })
+        case 'auth.changed':
+          if (data.authenticated === true && data.user) {
+            rawDispatch({
+              type: 'AUTH_SIGNED_IN',
+              user: data.user as unknown as AuthUser,
+              source: String(data.source) as SessionSource,
+            })
+            refreshAuth()
+          } else {
+            rawDispatch({
+              type: 'AUTH_SIGNED_OUT',
+              reason: typeof data.reason === 'string' ? data.reason : undefined,
+            })
+          }
           break
-        case 'demo.scenario_changed':
-          rawDispatch({
-            type: 'BACKEND_SCENARIO_CHANGED',
-            scenario: String(data.scenario),
-          })
+        case 'rad.sync_changed':
+          rawDispatch({ type: 'RAD_STATUS', rad: data as unknown as RadSyncStatus })
           break
       }
     }
 
-    const unsubscribe = backendApi.onEvent(handleEvent)
+    function refreshAuth() {
+      void backendApi.authStatus()
+        .then((status) => rawDispatch({ type: 'AUTH_STATUS', status }))
+        .catch(() => {
+          /* backend ainda iniciando: backend.ready repete a consulta. */
+        })
+    }
+
+    const unsubscribe = backendApi.onEvent((event) => {
+      handleEvent(event)
+      if (event.name === 'backend.ready') refreshAuth()
+    })
     void backendApi.getStatus()
       .then((status) => rawDispatch({ type: 'BACKEND_READY', status }))
       .catch(() => {
         /* O evento backend.ready fará uma nova tentativa após a inicialização. */
       })
+    refreshAuth()
     return unsubscribe
   }, [])
 
@@ -789,32 +588,6 @@ export function AppProvider({ children }: { children: ReactNode }) {
     document.documentElement.lang = state.language
     persistLanguage(state.language)
   }, [state.language])
-
-  // Simulação: conexão.
-  useEffect(() => {
-    if (hasBackend) return
-    if (state.connection !== 'connecting' || state.pinned) return
-    const timer = window.setTimeout(() => dispatch({ type: 'CONNECTION_READY' }), 1800)
-    return () => window.clearTimeout(timer)
-  }, [state.connection, state.pinned, hasBackend])
-
-  // Simulação: avanço dos estágios transitórios do ciclo de leitura.
-  useEffect(() => {
-    if (hasBackend) return
-    const meta = stageMeta[state.readingStage]
-    if (!meta.transient || state.pinned || state.connection !== 'connected') return
-    const timer = window.setTimeout(() => dispatch({ type: 'ADVANCE' }), meta.duration)
-    return () => window.clearTimeout(timer)
-  }, [state.readingStage, state.pinned, state.connection, hasBackend])
-
-  // Simulação: contagem da dose em tempo real durante a medição.
-  useEffect(() => {
-    if (hasBackend) return
-    const measuring = state.readingStage === 'reading-hp10' || state.readingStage === 'reading-hp007'
-    if (!measuring || state.pinned || state.mode === 'erase') return
-    const interval = window.setInterval(() => dispatch({ type: 'TICK_DOSE' }), DOSE_TICK_MS)
-    return () => window.clearInterval(interval)
-  }, [state.readingStage, state.pinned, state.mode, hasBackend])
 
   // Somente em desenvolvimento: expõe o dispatch para automação de validação visual.
   useEffect(() => {
@@ -858,12 +631,4 @@ export function useAppState(): AppState {
 
 export function useAppDispatch(): React.Dispatch<Action> {
   return useApp().dispatch
-}
-
-export function useThemeActions() {
-  const dispatch = useAppDispatch()
-  return useCallback(
-    () => dispatch({ type: 'SET_THEME', theme: document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark' }),
-    [dispatch],
-  )
 }

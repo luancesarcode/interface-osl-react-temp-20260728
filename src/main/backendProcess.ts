@@ -17,6 +17,17 @@ interface JsonRpcResponse {
   params?: BackendEvent
 }
 
+/**
+ * Relatórios e chamadas à API RAD podem levar mais tempo. O login RAD de um
+ * administrador faz até 5 requisições de 15 s; o prazo cobre o pior caso.
+ */
+const SLOW_METHODS = new Map([
+  ['export.pdf', 60_000],
+  ['rad.sync_now', 60_000],
+  ['auth.login', 120_000],
+  ['auth.verify_mfa', 120_000],
+])
+
 interface PendingRequest {
   resolve: (value: unknown) => void
   reject: (reason: Error) => void
@@ -48,9 +59,20 @@ export class BackendProcess {
       const command = packaged
         ? path.join(process.resourcesPath, 'backend', 'osl-backend.exe')
         : process.env.OSL_PYTHON || 'python'
+      const serialPort = process.env.OSL_SERIAL_PORT || 'COM7'
       const args = packaged
-        ? ['--data-dir', dataDir, '--mode', 'demo']
-        : ['-u', '-m', 'osl_backend', '--data-dir', dataDir, '--mode', 'demo']
+        ? ['--data-dir', dataDir, '--transport', 'serial', '--port', serialPort]
+        : [
+            '-u',
+            '-m',
+            'osl_backend',
+            '--data-dir',
+            dataDir,
+            '--transport',
+            'serial',
+            '--port',
+            serialPort,
+          ]
       const pythonPath = path.join(root, 'backend', 'src')
       const env = {
         ...process.env,
@@ -154,7 +176,7 @@ export class BackendProcess {
       const timer = setTimeout(() => {
         this.pending.delete(id)
         reject(new Error(`Timeout ao executar ${method}`))
-      }, method === 'export.pdf' ? 60_000 : 15_000)
+      }, SLOW_METHODS.get(method) ?? 15_000)
       this.pending.set(id, {
         resolve: (value) => resolve(value as T),
         reject,
@@ -196,4 +218,3 @@ export class BackendProcess {
     }
   }
 }
-

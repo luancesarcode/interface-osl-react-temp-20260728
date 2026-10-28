@@ -50,6 +50,3 @@ export function formatFactor(value: number, digits = 4): string {
   })
 }
 
-export function formatMs(value: number): string {
-  return `${value.toLocaleString(getActiveLanguage())} ms`
-}

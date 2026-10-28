@@ -1,9 +1,11 @@
 import { NavLink, useLocation } from 'react-router-dom'
 import {
+  CircleUserRound,
   Database,
   HeartPulse,
   Info,
   Lock,
+  LogOut,
   Moon,
   Radiation,
   SlidersHorizontal,
@@ -12,11 +14,10 @@ import {
   VolumeX,
   Wrench,
 } from 'lucide-react'
-import { useAppDispatch, useAppState } from '@/app/store'
+import { isAdmin, isCycleActive, useAppDispatch, useAppState } from '@/app/store'
 import { Tooltip } from '@/components/ui/Tooltip'
 import { t } from '@/content/i18n'
 import { cn } from '@/lib/utils'
-import type { ProtectedArea } from '@/types/ui'
 
 const activityItemClass =
   'group relative flex size-12 shrink-0 items-center justify-center text-ink-muted transition-colors duration-150 hover:bg-ink/8 hover:text-ink'
@@ -30,22 +31,14 @@ export function NavigationDock() {
   const dispatch = useAppDispatch()
   const location = useLocation()
   const isDark = state.theme === 'dark'
+  const admin = isAdmin(state)
+  const user = state.auth.user
   const navItems = [
-    { to: '/leitura', label: t.nav.reading, icon: Radiation, area: null },
-    { to: '/resultados', label: t.nav.results, icon: Database, area: null },
-    { to: '/autoteste', label: t.nav.autotest, icon: HeartPulse, area: null },
-    {
-      to: '/configuracoes',
-      label: t.nav.settings,
-      icon: SlidersHorizontal,
-      area: 'settings' as ProtectedArea,
-    },
-    {
-      to: '/manutencao',
-      label: t.nav.maintenance,
-      icon: Wrench,
-      area: 'maintenance' as ProtectedArea,
-    },
+    { to: '/leitura', label: t.nav.reading, icon: Radiation, adminOnly: false },
+    { to: '/resultados', label: t.nav.results, icon: Database, adminOnly: false },
+    { to: '/autoteste', label: t.nav.autotest, icon: HeartPulse, adminOnly: false },
+    { to: '/configuracoes', label: t.nav.settings, icon: SlidersHorizontal, adminOnly: true },
+    { to: '/manutencao', label: t.nav.maintenance, icon: Wrench, adminOnly: true },
   ]
 
   return (
@@ -55,7 +48,7 @@ export function NavigationDock() {
     >
       <div className="flex flex-1 flex-col items-center">
         {navItems.map((item) => {
-          const locked = item.area !== null && !state.adminUnlocked
+          const locked = item.adminOnly && !admin
           const Icon = item.icon
           const active = location.pathname.startsWith(item.to)
 
@@ -80,21 +73,13 @@ export function NavigationDock() {
               'bg-ink/7 text-ink before:absolute before:inset-y-2 before:left-0 before:w-0.5 before:rounded-r-full before:bg-accent-strong',
           )
 
-          const inner = locked ? (
-            <button
-              key={item.to}
-              onClick={() => dispatch({ type: 'OPEN_LOGIN', area: item.area })}
-              className={classes}
-              aria-label={`${item.label} — ${t.nav.locked}`}
-            >
-              {content}
-            </button>
-          ) : (
+          // Itens bloqueados continuam navegáveis: a página explica a restrição.
+          const inner = (
             <NavLink
               key={item.to}
               to={item.to}
               className={classes}
-              aria-label={item.label}
+              aria-label={locked ? `${item.label} — ${t.nav.locked}` : item.label}
             >
               {content}
             </NavLink>
@@ -177,6 +162,46 @@ export function NavigationDock() {
             className={activityItemClass}
           >
             <Info className="size-[22px]" strokeWidth={1.7} aria-hidden />
+          </button>
+        </Tooltip>
+
+        <Tooltip
+          content={user ? `${t.nav.account} — ${user.display_name}` : t.nav.account}
+          side="right"
+          className="w-full"
+          bubbleClassName={activityTooltipClass}
+          delayMs={500}
+        >
+          <NavLink
+            to="/conta"
+            aria-label={t.nav.account}
+            className={cn(
+              activityItemClass,
+              location.pathname.startsWith('/conta') &&
+                'bg-ink/7 text-ink before:absolute before:inset-y-2 before:left-0 before:w-0.5 before:rounded-r-full before:bg-accent-strong',
+            )}
+          >
+            <CircleUserRound className="size-[22px]" strokeWidth={1.7} aria-hidden />
+            {state.auth.rad && state.auth.rad.pending > 0 && state.auth.rad.linked ? (
+              <span aria-hidden className="absolute right-1.5 bottom-1.5 size-1.5 rounded-full bg-warning" />
+            ) : null}
+          </NavLink>
+        </Tooltip>
+
+        <Tooltip
+          content={isCycleActive(state) ? t.auth.errors.CYCLE_ACTIVE : t.nav.logout}
+          side="right"
+          className="w-full"
+          bubbleClassName={activityTooltipClass}
+          delayMs={500}
+        >
+          <button
+            onClick={() => dispatch({ type: 'LOGOUT' })}
+            aria-label={t.nav.logout}
+            disabled={isCycleActive(state)}
+            className={cn(activityItemClass, 'disabled:cursor-not-allowed disabled:opacity-40')}
+          >
+            <LogOut className="size-[22px]" strokeWidth={1.7} aria-hidden />
           </button>
         </Tooltip>
       </div>

@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import csv
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
 from pathlib import Path
+import re
 import shutil
 import sqlite3
 import threading
@@ -15,6 +16,44 @@ from uuid import uuid4
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+
+
+def utc_after(**delta: float) -> str:
+    return (datetime.now(timezone.utc) + timedelta(**delta)).isoformat(timespec="milliseconds")
+
+
+PBKDF2_ITERATIONS = 310_000
+MAX_FAILED_LOGINS = 5
+LOCKOUT_MINUTES = 5
+OFFLINE_LOGIN_DAYS = 7
+MAX_SYNC_ATTEMPTS = 5
+ROLES = ("admin", "operator")
+USERNAME_PATTERN = re.compile(r"[a-z0-9][a-z0-9._-]{2,31}")
+USER_COLUMNS = (
+    "username, display_name, role, source, email, active, must_change_password, "
+    "last_login_at, created_at, updated_at"
+)
+
+
+class AccountError(ValueError):
+    """Violação de regra de conta: mensagem pronta para o operador."""
+
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+
+
+def _derive(password: str, salt: bytes, iterations: int) -> str:
+    return hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, iterations).hex()
+
+
+def validate_password(password: str, username: str = "") -> None:
+    if not isinstance(password, str) or not 8 <= len(password) <= 128:
+        raise AccountError("PASSWORD_POLICY", "A senha deve ter de 8 a 128 caracteres.")
+    if not any(c.isalpha() for c in password) or not any(c.isdigit() for c in password):
+        raise AccountError("PASSWORD_POLICY", "A senha deve conter letras e números.")
+    if username and password.lower() == username.lower():
+        raise AccountError("PASSWORD_POLICY", "A senha não pode ser igual ao usuário.")
 
 
 SCHEMA = """
@@ -112,6 +151,32 @@ CREATE TABLE IF NOT EXISTS audit_log (
     detail TEXT
 );
 
+CREATE TABLE IF NOT EXISTS rad_link (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    base_url TEXT NOT NULL,
+    account_email TEXT,
+    rad_user_id TEXT,
+    token_id TEXT,
+    token_secret TEXT,
+    token_expires_at TEXT,
+    linked_at TEXT,
+    sync_history INTEGER NOT NULL DEFAULT 0 CHECK (sync_history IN (0, 1)),
+    sync_simulated INTEGER NOT NULL DEFAULT 0 CHECK (sync_simulated IN (0, 1)),
+    last_sync_at TEXT,
+    last_error TEXT,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS reading_sync (
+    reading_id TEXT PRIMARY KEY,
+    rad_record_id TEXT,
+    synced_at TEXT,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (reading_id) REFERENCES readings(id) ON DELETE CASCADE
+);
+
 CREATE INDEX IF NOT EXISTS idx_readings_time ON readings(time DESC);
 CREATE INDEX IF NOT EXISTS idx_readings_dosimeter ON readings(dosimeter_id);
 CREATE INDEX IF NOT EXISTS idx_readings_reader ON readings(reader_id);
@@ -120,9 +185,11 @@ CREATE INDEX IF NOT EXISTS idx_readings_status ON readings(status);
 
 
 class Database:
-    def __init__(self, path: Path, *, demo: bool):
+    def __init__(self, path: Path, *, default_simulated: bool = True):
         self.path = path
-        self.demo = demo
+        self.default_simulated = default_simulated
+        # Usuário da sessão atual, gravado na auditoria; definido pelo AuthManager.
+        self.actor: str | None = None
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.connection = sqlite3.connect(path, check_same_thread=False)
         self.connection.row_factory = sqlite3.Row
@@ -148,6 +215,51 @@ class Database:
                 "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(2, ?)",
                 (utc_now(),),
             )
+            self._migrate_v3()
+
+    def _columns(self, table: str) -> set[str]:
+        return {row["name"] for row in self.connection.execute(f"PRAGMA table_info({table})")}
+
+    def _migrate_v3(self) -> None:
+        """Contas com papéis, bloqueio por tentativas, login RAD e autoria das leituras."""
+        applied = self.connection.execute(
+            "SELECT 1 FROM schema_migrations WHERE version = 3"
+        ).fetchone()
+        user_columns = self._columns("users")
+        for name, ddl in (
+            ("display_name", "TEXT"),
+            ("role", "TEXT NOT NULL DEFAULT 'operator'"),
+            ("source", "TEXT NOT NULL DEFAULT 'local'"),
+            ("email", "TEXT"),
+            ("rad_user_id", "TEXT"),
+            ("failed_attempts", "INTEGER NOT NULL DEFAULT 0"),
+            ("locked_until", "TEXT"),
+            ("last_login_at", "TEXT"),
+            ("offline_valid_until", "TEXT"),
+        ):
+            if name not in user_columns:
+                self.connection.execute(f"ALTER TABLE users ADD COLUMN {name} {ddl}")
+        if "operator" not in self._columns("readings"):
+            self.connection.execute("ALTER TABLE readings ADD COLUMN operator TEXT")
+        rad_link_columns = self._columns("rad_link")
+        for name, ddl in (
+            ("linked_at", "TEXT"),
+            ("sync_history", "INTEGER NOT NULL DEFAULT 0"),
+        ):
+            if name not in rad_link_columns:
+                self.connection.execute(f"ALTER TABLE rad_link ADD COLUMN {name} {ddl}")
+        if "actor" not in self._columns("audit_log"):
+            self.connection.execute("ALTER TABLE audit_log ADD COLUMN actor TEXT")
+        if not applied:
+            # A conta histórica "admin" passa a ser explicitamente administradora.
+            self.connection.execute(
+                "UPDATE users SET role = 'admin', display_name = COALESCE(display_name, 'Administrador') "
+                "WHERE username = 'admin'"
+            )
+            self.connection.execute(
+                "INSERT INTO schema_migrations(version, applied_at) VALUES(3, ?)",
+                (utc_now(),),
+            )
 
     def _seed(self) -> None:
         now = utc_now()
@@ -170,12 +282,12 @@ class Database:
                 """,
                 (now, now),
             )
-            demo_dosimeters = [
+            initial_dosimeters = [
                 ("1000002345", 1.0234, 0.9871),
                 ("1000002346", 0.9642, 1.0155),
                 ("0080019824", 1.0, 1.0),
             ]
-            for dosimeter_id, ecc_hp10, ecc_hp007 in demo_dosimeters:
+            for dosimeter_id, ecc_hp10, ecc_hp007 in initial_dosimeters:
                 self.connection.execute(
                     """
                     INSERT OR IGNORE INTO dosimeters(
@@ -189,22 +301,14 @@ class Database:
             ).fetchone()
             if user is None:
                 salt = secrets.token_bytes(16)
-                iterations = 310_000
-                password = "demo3001" if self.demo else "rad3001"
-                digest = hashlib.pbkdf2_hmac(
-                    "sha256",
-                    password.encode("utf-8"),
-                    salt,
-                    iterations,
-                )
                 self.connection.execute(
                     """
                     INSERT INTO users(
                         username, password_hash, salt, iterations, active,
-                        must_change_password, created_at, updated_at
-                    ) VALUES('admin', ?, ?, ?, 1, 1, ?, ?)
+                        must_change_password, display_name, role, source, created_at, updated_at
+                    ) VALUES('admin', ?, ?, ?, 1, 1, 'Administrador', 'admin', 'local', ?, ?)
                     """,
-                    (digest.hex(), salt.hex(), iterations, now, now),
+                    (_derive("rad3001", salt, PBKDF2_ITERATIONS), salt.hex(), PBKDF2_ITERATIONS, now, now),
                 )
 
     def settings(self) -> dict[str, Any]:
@@ -285,13 +389,14 @@ class Database:
             "reader_rcf",
             "status",
             "simulated",
+            "operator",
             "created_at",
         ]
         payload = {
             **value,
             "id": reading_id,
             "time": value.get("time") or created_at,
-            "simulated": int(bool(value.get("simulated", self.demo))),
+            "simulated": int(bool(value.get("simulated", self.default_simulated))),
             "created_at": created_at,
         }
         placeholders = ", ".join("?" for _ in columns)
@@ -316,46 +421,392 @@ class Database:
                 INSERT INTO autotests(id, time, reader_id, outcome, values_json, simulated)
                 VALUES(?, ?, ?, ?, ?, ?)
                 """,
-                (identifier, utc_now(), reader_id, outcome, values_json, int(self.demo)),
+                (
+                    identifier,
+                    utc_now(),
+                    reader_id,
+                    outcome,
+                    values_json,
+                    int(self.default_simulated),
+                ),
             )
         return identifier
 
-    def authenticate(self, username: str, password: str) -> dict[str, Any]:
-        normalized = username.strip().lower()
-        with self._lock:
-            row = self.connection.execute(
-                """
-                SELECT username, password_hash, salt, iterations, active, must_change_password
-                FROM users WHERE username = ?
-                """,
-                (normalized,),
-            ).fetchone()
+    # ------------------------------------------------------------------ contas
+
+    def _check_password(self, row: sqlite3.Row | None, password: str, *, offline: bool = False) -> tuple[bool, bool, bool]:
+        """Confere a senha com bloqueio após 5 falhas seguidas.
+
+        Retorna (login válido, conta bloqueada, senha correta mas conta desativada).
+        """
         # Executa uma derivação também para usuário ausente, reduzindo diferença
         # de tempo observável sem registrar a senha.
         salt = bytes.fromhex(row["salt"]) if row else b"\0" * 16
-        iterations = int(row["iterations"]) if row else 310_000
+        iterations = int(row["iterations"]) if row else PBKDF2_ITERATIONS
         expected = row["password_hash"] if row else "0" * 64
-        actual = hashlib.pbkdf2_hmac(
-            "sha256",
-            password.encode("utf-8"),
-            salt,
-            iterations,
-        ).hex()
-        valid = bool(row and row["active"] and hmac.compare_digest(actual, expected))
+        actual = _derive(password, salt, iterations)
+        now = utc_now()
+        locked = bool(row and row["locked_until"] and row["locked_until"] > now)
+        usable = bool(row and (not offline or (row["offline_valid_until"] or "") > now))
+        matches = usable and not locked and hmac.compare_digest(actual, expected)
+        if row is None:
+            return False, False, False
+        valid = matches and bool(row["active"])
+        username = row["username"]
         with self._lock, self.connection:
-            self._audit(
-                "login_success" if valid else "login_failure",
-                "user",
-                normalized or None,
-                None,
-            )
+            if valid:
+                self.connection.execute(
+                    "UPDATE users SET failed_attempts = 0, locked_until = NULL, last_login_at = ? WHERE username = ?",
+                    (now, username),
+                )
+            elif not locked and not matches:
+                attempts = int(row["failed_attempts"] or 0) + 1
+                lock_until = utc_after(minutes=LOCKOUT_MINUTES) if attempts >= MAX_FAILED_LOGINS else None
+                self.connection.execute(
+                    "UPDATE users SET failed_attempts = ?, locked_until = ? WHERE username = ?",
+                    (0 if lock_until else attempts, lock_until, username),
+                )
+                if lock_until:
+                    self._audit("account_locked", "user", username, None)
+                    locked = True
+        return valid, locked, matches and not valid
+
+    def authenticate(self, username: str, password: str) -> dict[str, Any]:
+        """Login de conta local. Após 5 falhas seguidas a conta fica bloqueada por 5 minutos."""
+        normalized = username.strip().lower()
+        with self._lock:
+            row = self.connection.execute(
+                "SELECT * FROM users WHERE username = ? AND source = 'local'",
+                (normalized,),
+            ).fetchone()
+        valid, locked, disabled = self._check_password(row, password)
+        self.audit("login_success" if valid else "login_failure", "user", normalized or None,
+                   "locked" if locked else "disabled" if disabled else None)
         if not valid:
-            return {"authenticated": False}
+            result: dict[str, Any] = {"authenticated": False}
+            if locked:
+                result["locked"] = True
+            if disabled:
+                result["disabled"] = True
+            return result
+        user = self.get_user(normalized)
+        assert user is not None
         return {
             "authenticated": True,
-            "username": row["username"],
-            "must_change_password": bool(row["must_change_password"]),
+            "username": user["username"],
+            "must_change_password": user["must_change_password"],
+            "user": user,
         }
+
+    def authenticate_offline(self, email: str, password: str) -> dict[str, Any]:
+        """Login de conta RAD sem rede, válido por 7 dias após o último login online."""
+        normalized = email.strip().lower()
+        with self._lock:
+            row = self.connection.execute(
+                "SELECT * FROM users WHERE username = ? AND source = 'rad'", (normalized,)
+            ).fetchone()
+        valid, locked, disabled = self._check_password(row, password, offline=True)
+        self.audit("login_success" if valid else "login_failure", "user", normalized or None, "rad-offline")
+        # Com verificador offline válido, uma falha é senha errada, não falta de rede.
+        has_verifier = bool(row and row["password_hash"] and (row["offline_valid_until"] or "") > utc_now())
+        return {
+            "authenticated": valid,
+            "locked": locked,
+            "disabled": disabled,
+            "has_verifier": has_verifier,
+            "user": self.get_user(normalized) if valid else None,
+        }
+
+    def get_user(self, username: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self.connection.execute(
+                f"SELECT {USER_COLUMNS} FROM users WHERE username = ?",
+                (username.strip().lower(),),
+            ).fetchone()
+        return self._public_user(dict(row)) if row else None
+
+    def list_users(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self.connection.execute(
+                f"SELECT {USER_COLUMNS} FROM users ORDER BY role, username"
+            ).fetchall()
+        return [self._public_user(dict(row)) for row in rows]
+
+    def create_user(
+        self,
+        username: str,
+        display_name: str,
+        password: str,
+        role: str = "operator",
+    ) -> dict[str, Any]:
+        normalized = username.strip().lower()
+        if not USERNAME_PATTERN.fullmatch(normalized):
+            raise AccountError(
+                "INVALID_USERNAME",
+                "O usuário deve ter de 3 a 32 caracteres: letras minúsculas, números, ponto, hífen ou sublinhado.",
+            )
+        name = self._display_name(display_name)
+        if role not in ROLES:
+            raise AccountError("INVALID_ROLE", "Perfil inválido.")
+        validate_password(password, normalized)
+        salt = secrets.token_bytes(16)
+        now = utc_now()
+        with self._lock, self.connection:
+            if self.connection.execute("SELECT 1 FROM users WHERE username = ?", (normalized,)).fetchone():
+                raise AccountError("USER_EXISTS", "Já existe um usuário com esse nome.")
+            self.connection.execute(
+                """
+                INSERT INTO users(
+                    username, password_hash, salt, iterations, active, must_change_password,
+                    display_name, role, source, created_at, updated_at
+                ) VALUES(?, ?, ?, ?, 1, 1, ?, ?, 'local', ?, ?)
+                """,
+                (normalized, _derive(password, salt, PBKDF2_ITERATIONS), salt.hex(),
+                 PBKDF2_ITERATIONS, name, role, now, now),
+            )
+            self._audit("create", "user", normalized, role)
+        user = self.get_user(normalized)
+        assert user is not None
+        return user
+
+    def update_user(self, username: str, changes: dict[str, Any], *, acting_user: str) -> dict[str, Any]:
+        normalized = username.strip().lower()
+        current = self.get_user(normalized)
+        if current is None:
+            raise AccountError("USER_NOT_FOUND", "Usuário não encontrado.")
+        update: dict[str, Any] = {}
+        if "display_name" in changes:
+            update["display_name"] = self._display_name(changes["display_name"])
+        if "role" in changes:
+            if changes["role"] not in ROLES:
+                raise AccountError("INVALID_ROLE", "Perfil inválido.")
+            update["role"] = changes["role"]
+        if "active" in changes:
+            update["active"] = int(bool(changes["active"]))
+        if not update:
+            return current
+        removes_admin = current["role"] == "admin" and current["active"] and (
+            update.get("role", "admin") != "admin" or update.get("active", 1) == 0
+        )
+        if normalized == acting_user and (removes_admin or update.get("active", 1) == 0):
+            raise AccountError("SELF_LOCKOUT", "Você não pode desativar nem rebaixar a própria conta.")
+        update["updated_at"] = utc_now()
+        with self._lock, self.connection:
+            if removes_admin:
+                admins = self.connection.execute(
+                    "SELECT COUNT(*) FROM users WHERE role = 'admin' AND active = 1"
+                ).fetchone()[0]
+                if admins <= 1:
+                    raise AccountError("LAST_ADMIN", "É necessário manter pelo menos um administrador ativo.")
+            assignments = ", ".join(f"{key} = ?" for key in update)
+            self.connection.execute(
+                f"UPDATE users SET {assignments} WHERE username = ?",
+                (*update.values(), normalized),
+            )
+            self._audit("update", "user", normalized, ",".join(k for k in update if k != "updated_at"))
+        user = self.get_user(normalized)
+        assert user is not None
+        return user
+
+    def set_password(self, username: str, password: str, *, must_change: bool) -> None:
+        """Define a senha de uma conta local (redefinição pelo administrador ou troca pelo usuário)."""
+        normalized = username.strip().lower()
+        validate_password(password, normalized)
+        salt = secrets.token_bytes(16)
+        with self._lock, self.connection:
+            cursor = self.connection.execute(
+                """
+                UPDATE users SET password_hash = ?, salt = ?, iterations = ?, must_change_password = ?,
+                    failed_attempts = 0, locked_until = NULL, updated_at = ?
+                WHERE username = ? AND source = 'local'
+                """,
+                (_derive(password, salt, PBKDF2_ITERATIONS), salt.hex(), PBKDF2_ITERATIONS,
+                 int(must_change), utc_now(), normalized),
+            )
+            if cursor.rowcount == 0:
+                raise AccountError("USER_NOT_FOUND", "Conta local não encontrada.")
+            self._audit("password_reset" if must_change else "password_changed", "user", normalized, None)
+
+    def change_password(self, username: str, current: str, new: str) -> None:
+        normalized = username.strip().lower()
+        with self._lock:
+            row = self.connection.execute(
+                "SELECT password_hash, salt, iterations FROM users WHERE username = ? AND source = 'local'",
+                (normalized,),
+            ).fetchone()
+        if row is None:
+            raise AccountError("USER_NOT_FOUND", "A senha de contas RAD é alterada no console RAD.")
+        derived = _derive(current, bytes.fromhex(row["salt"]), int(row["iterations"]))
+        if not hmac.compare_digest(derived, row["password_hash"]):
+            raise AccountError("WRONG_CURRENT_PASSWORD", "A senha atual não confere.")
+        if current == new:
+            raise AccountError("PASSWORD_POLICY", "Escolha uma senha diferente da atual.")
+        self.set_password(normalized, new, must_change=False)
+
+    def register_rad_user(self, email: str, display_name: str, rad_user_id: str) -> dict[str, Any]:
+        """Primeiro acesso de uma conta RAD: fica inativa até um administrador desta estação liberar."""
+        normalized = email.strip().lower()
+        now = utc_now()
+        name = (display_name or normalized).strip()[:100] or normalized
+        with self._lock, self.connection:
+            self.connection.execute(
+                """
+                INSERT INTO users(
+                    username, password_hash, salt, iterations, active, must_change_password,
+                    display_name, role, source, email, rad_user_id, created_at, updated_at
+                ) VALUES(?, '', '', ?, 0, 0, ?, 'operator', 'rad', ?, ?, ?, ?)
+                """,
+                (normalized, PBKDF2_ITERATIONS, name, normalized, rad_user_id, now, now),
+            )
+            self._audit("create", "user", normalized, "rad-pending")
+        user = self.get_user(normalized)
+        assert user is not None
+        return user
+
+    def refresh_rad_user(self, email: str, display_name: str, rad_user_id: str, password: str) -> dict[str, Any]:
+        """Login online de conta RAD liberada: atualiza dados e o verificador do acesso offline.
+
+        O perfil (admin/operador) é definido apenas pelo administrador desta estação.
+        """
+        normalized = email.strip().lower()
+        salt = secrets.token_bytes(16)
+        now = utc_now()
+        name = (display_name or normalized).strip()[:100] or normalized
+        with self._lock, self.connection:
+            self.connection.execute(
+                """
+                UPDATE users SET password_hash = ?, salt = ?, iterations = ?, display_name = ?,
+                    rad_user_id = ?, last_login_at = ?, offline_valid_until = ?, failed_attempts = 0,
+                    locked_until = NULL, updated_at = ?
+                WHERE username = ? AND source = 'rad' AND active = 1
+                """,
+                (_derive(password, salt, PBKDF2_ITERATIONS), salt.hex(), PBKDF2_ITERATIONS, name,
+                 rad_user_id, now, utc_after(days=OFFLINE_LOGIN_DAYS), now, normalized),
+            )
+            self._audit("login_success", "user", normalized, "rad")
+        user = self.get_user(normalized)
+        assert user is not None
+        return user
+
+    @staticmethod
+    def _display_name(value: Any) -> str:
+        name = str(value or "").strip()
+        if not 2 <= len(name) <= 100 or any(ord(c) < 32 for c in name):
+            raise AccountError("INVALID_NAME", "O nome deve ter entre 2 e 100 caracteres.")
+        return name
+
+    @staticmethod
+    def _public_user(row: dict[str, Any]) -> dict[str, Any]:
+        row["active"] = bool(row["active"])
+        row["must_change_password"] = bool(row["must_change_password"])
+        row["display_name"] = row.get("display_name") or row["username"]
+        return row
+
+    # ------------------------------------------------------ integração RAD
+
+    def rad_link(self) -> dict[str, Any] | None:
+        with self._lock:
+            row = self.connection.execute("SELECT * FROM rad_link WHERE id = 1").fetchone()
+        return dict(row) if row else None
+
+    def save_rad_link(self, values: dict[str, Any]) -> dict[str, Any]:
+        allowed = {
+            "base_url", "account_email", "rad_user_id", "token_id", "token_secret",
+            "token_expires_at", "linked_at", "sync_history", "sync_simulated",
+            "last_sync_at", "last_error",
+        }
+        update = {key: value for key, value in values.items() if key in allowed}
+        update["updated_at"] = utc_now()
+        with self._lock, self.connection:
+            if self.connection.execute("SELECT 1 FROM rad_link WHERE id = 1").fetchone():
+                assignments = ", ".join(f"{key} = ?" for key in update)
+                self.connection.execute(f"UPDATE rad_link SET {assignments} WHERE id = 1", tuple(update.values()))
+            else:
+                update.setdefault("base_url", "")
+                columns = ", ".join(["id", *update])
+                placeholders = ", ".join("?" for _ in range(len(update) + 1))
+                self.connection.execute(
+                    f"INSERT INTO rad_link({columns}) VALUES({placeholders})", (1, *update.values())
+                )
+            if "token_id" in values:
+                self._audit("link" if values.get("token_id") else "unlink", "rad_link",
+                            values.get("account_email"), None)
+        link = self.rad_link()
+        assert link is not None
+        return link
+
+    _SYNC_SCOPE = """
+        FROM readings r LEFT JOIN reading_sync s ON s.reading_id = r.id
+        WHERE (:simulated = 1 OR r.simulated = 0) AND (:since IS NULL OR r.time >= :since)
+    """
+
+    def pending_sync(self, *, include_simulated: bool, since: str | None, limit: int = 50) -> list[dict[str, Any]]:
+        """Leituras ainda não enviadas; as que falharam várias vezes deixam de bloquear a fila."""
+        with self._lock:
+            rows = self.connection.execute(
+                f"""
+                SELECT r.* {self._SYNC_SCOPE}
+                    AND s.rad_record_id IS NULL AND COALESCE(s.attempts, 0) < :max_attempts
+                ORDER BY COALESCE(s.attempts, 0), r.time LIMIT :limit
+                """,
+                {"simulated": int(include_simulated), "since": since,
+                 "max_attempts": MAX_SYNC_ATTEMPTS, "limit": limit},
+            ).fetchall()
+        return [self._normalize_row(dict(row)) for row in rows]
+
+    def mark_synced(self, reading_id: str, rad_record_id: str) -> None:
+        now = utc_now()
+        with self._lock, self.connection:
+            self.connection.execute(
+                """
+                INSERT INTO reading_sync(reading_id, rad_record_id, synced_at, attempts, last_error, updated_at)
+                VALUES(?, ?, ?, 1, NULL, ?)
+                ON CONFLICT(reading_id) DO UPDATE SET rad_record_id = excluded.rad_record_id,
+                    synced_at = excluded.synced_at, attempts = attempts + 1, last_error = NULL,
+                    updated_at = excluded.updated_at
+                """,
+                (reading_id, rad_record_id, now, now),
+            )
+
+    def mark_sync_failed(self, reading_id: str, error: str) -> None:
+        now = utc_now()
+        with self._lock, self.connection:
+            self.connection.execute(
+                """
+                INSERT INTO reading_sync(reading_id, attempts, last_error, updated_at) VALUES(?, 1, ?, ?)
+                ON CONFLICT(reading_id) DO UPDATE SET attempts = attempts + 1,
+                    last_error = excluded.last_error, updated_at = excluded.updated_at
+                """,
+                (reading_id, error[:300], now),
+            )
+
+    def sync_counts(self, *, include_simulated: bool, since: str | None) -> dict[str, int]:
+        with self._lock:
+            row = self.connection.execute(
+                f"""
+                SELECT
+                    COUNT(*) FILTER (WHERE s.rad_record_id IS NOT NULL) AS synced,
+                    COUNT(*) FILTER (WHERE s.rad_record_id IS NULL
+                                     AND COALESCE(s.attempts, 0) < :max_attempts) AS pending,
+                    COUNT(*) FILTER (WHERE s.rad_record_id IS NULL
+                                     AND COALESCE(s.attempts, 0) >= :max_attempts) AS failed
+                {self._SYNC_SCOPE}
+                """,
+                {"simulated": int(include_simulated), "since": since, "max_attempts": MAX_SYNC_ATTEMPTS},
+            ).fetchone()
+        return {"synced": int(row["synced"]), "pending": int(row["pending"]), "failed": int(row["failed"])}
+
+    def retry_failed_sync(self) -> None:
+        """Devolve à fila as leituras que esgotaram as tentativas de envio."""
+        with self._lock, self.connection:
+            self.connection.execute(
+                "UPDATE reading_sync SET attempts = 0, updated_at = ? WHERE rad_record_id IS NULL",
+                (utc_now(),),
+            )
+
+    def audit(self, action: str, entity: str, entity_id: str | None, detail: str | None) -> None:
+        with self._lock, self.connection:
+            self._audit(action, entity, entity_id, detail)
 
     def query(
         self,
@@ -531,10 +982,9 @@ class Database:
                 writer.writerows(rows)
         return destination
 
-    def reset_demo(self) -> None:
-        if not self.demo:
-            raise PermissionError("reset disponível somente no banco de demonstração")
-        backup = self.path.with_suffix(".before-reset.sqlite3")
+    def reset_environment(self) -> Path:
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        backup = self.path.with_name(f"{self.path.stem}.before-reset-{stamp}.sqlite3")
         with self._lock:
             self.connection.commit()
             shutil.copy2(self.path, backup)
@@ -542,6 +992,7 @@ class Database:
             self.connection.execute("DELETE FROM autotests")
             self.connection.execute("DELETE FROM audit_log")
             self.connection.commit()
+        return backup
 
     def _audit(
         self,
@@ -551,8 +1002,8 @@ class Database:
         detail: str | None,
     ) -> None:
         self.connection.execute(
-            "INSERT INTO audit_log(time, action, entity, entity_id, detail) VALUES(?, ?, ?, ?, ?)",
-            (utc_now(), action, entity, entity_id, detail),
+            "INSERT INTO audit_log(time, action, entity, entity_id, detail, actor) VALUES(?, ?, ?, ?, ?, ?)",
+            (utc_now(), action, entity, entity_id, detail, self.actor),
         )
 
     @staticmethod

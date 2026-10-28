@@ -143,7 +143,7 @@ export const PasswordField = forwardRef<HTMLInputElement, TextFieldProps>(functi
       />
       <button
         type="button"
-        aria-label={visible ? t.login.hide : t.login.show}
+        aria-label={visible ? t.auth.hidePassword : t.auth.showPassword}
         aria-pressed={visible}
         onClick={() => setVisible((v) => !v)}
         className="absolute inset-y-0 right-0 flex w-10 items-center justify-center rounded-r-xl text-ink-muted transition-colors duration-200 hover:text-ink"

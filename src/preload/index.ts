@@ -1,9 +1,10 @@
 import { contextBridge, ipcRenderer } from 'electron'
 import type {
   BackendEvent,
-  BackendMode,
   BackendSettings,
   ElectronApi,
+  ExportPayload,
+  TextFileSaveOptions,
 } from '../shared/backend-contract'
 
 const request = <T>(method: string, params: Record<string, unknown> = {}) =>
@@ -11,6 +12,8 @@ const request = <T>(method: string, params: Record<string, unknown> = {}) =>
 
 const api: ElectronApi = {
   platform: process.platform,
+  saveTextFile: (options: TextFileSaveOptions) =>
+    ipcRenderer.invoke('file:save-text', options) as Promise<{ path: string; canceled?: boolean }>,
   windowControls: {
     minimize: () => ipcRenderer.send('window:minimize'),
     toggleMaximize: () => ipcRenderer.send('window:toggle-maximize'),
@@ -23,15 +26,31 @@ const api: ElectronApi = {
   },
   backend: {
     getStatus: () => request('system.get_status'),
-    setMode: (mode: BackendMode) => request('system.set_mode', { mode }),
     listPorts: () => request('serial.list_ports'),
-    connect: (options = {}) => request('serial.connect', options),
-    disconnect: () => request('serial.disconnect'),
+    connect: (options = {}) => request('equipment.connect', options),
+    disconnect: () => request('equipment.disconnect'),
     getSettings: () => request('settings.get'),
     updateSettings: (values: Partial<BackendSettings>) =>
       request('settings.update', values as Record<string, unknown>),
+    authStatus: () => request('auth.status'),
     authenticate: (username, password) =>
       request('auth.login', { username, password }),
+    verifyMfa: (code) => request('auth.verify_mfa', { code }),
+    logout: () => request('auth.logout'),
+    changePassword: (currentPassword, newPassword) =>
+      request('auth.change_password', {
+        current_password: currentPassword,
+        new_password: newPassword,
+      }),
+    listUsers: () => request('users.list'),
+    createUser: (value) => request('users.create', value),
+    updateUser: (username, changes) => request('users.update', { username, ...changes }),
+    resetUserPassword: (username, password) =>
+      request('users.reset_password', { username, password }),
+    radStatus: () => request('rad.status'),
+    radSyncNow: () => request('rad.sync_now'),
+    radConfigure: (values) => request('rad.configure', values),
+    radUnlink: () => request('rad.unlink'),
     startCycle: (options) => request('cycle.start', options),
     stopCycle: () => request('cycle.stop'),
     confirmBarcode: (barcode) => request('cycle.confirm_barcode', { barcode }),
@@ -42,12 +61,9 @@ const api: ElectronApi = {
     updateRecord: (dataset, id, value) =>
       request('records.update', { dataset, id, value }),
     deleteRecord: (dataset, id) => request('records.delete', { dataset, id }),
-    exportRecords: (dataset) => request('export.xlsx', { dataset }),
+    exportRecords: (dataset, format = 'xlsx', payload?: ExportPayload) =>
+      request(format === 'pdf' ? 'export.pdf' : 'export.xlsx', { dataset, ...payload }),
     createBackup: () => request('backup.create'),
-    listScenarios: () => request('demo.list_scenarios'),
-    setScenario: (scenario, seed = 3001) =>
-      request('demo.set_scenario', { scenario, seed }),
-    resetDemo: () => request('demo.reset'),
     onEvent: (callback: (event: BackendEvent) => void) => {
       const listener = (_event: unknown, value: BackendEvent) => callback(value)
       ipcRenderer.on('backend:event', listener)

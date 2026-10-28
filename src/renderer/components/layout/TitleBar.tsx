@@ -174,10 +174,6 @@ export function TitleBar() {
         {t.app.product}
         <span className="ml-2 font-normal text-ink-muted">{t.app.vendor}</span>
       </p>
-      <span className="ml-1 rounded-full bg-accent-soft px-2 py-0.5 text-[11px] font-medium text-accent-strong">
-        {t.app.demoMode}
-      </span>
-
       <div className="titlebar-no-drag ml-auto flex items-center gap-1">
         <LanguageSelector />
         <button

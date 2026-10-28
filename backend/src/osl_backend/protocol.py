@@ -46,6 +46,7 @@ COMMAND_MEANINGS: dict[str, str] = {
 
 DATA_MEANINGS: dict[str, str] = {
     "R": "Número de série da leitora",
+    "C": "Código de barras do dosímetro",
     "I": "Estado da máquina",
     "A": "Contagem Hp(10) / contador técnico",
     "B": "Contagem Hp(0,07)",
@@ -76,12 +77,6 @@ def build_reader_frame(kind: str, value: str) -> str:
     if len(kind) != 1 or not kind.isascii():
         raise ValueError("tipo de frame inválido")
     return f"#L1%{kind}{value}&"
-
-
-def build_command(body: str) -> str:
-    if not body or "&" in body:
-        raise ValueError("corpo de comando inválido")
-    return f"#S1%{body}&"
 
 
 def parse_frame(raw: str) -> Frame:
@@ -162,4 +157,3 @@ class IncrementalFrameParser:
             frames.append(candidate)
 
         return frames
-

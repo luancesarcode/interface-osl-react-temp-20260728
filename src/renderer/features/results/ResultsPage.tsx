@@ -11,7 +11,7 @@ import {
   Trash2,
   Waves,
 } from 'lucide-react'
-import { useAppState } from '@/app/store'
+import { isAdmin, useAppState } from '@/app/store'
 import { PageHeader } from '@/components/layout/PageHeader'
 import { Badge, ReadingStatusBadge } from '@/components/ui/Badge'
 import { Button } from '@/components/ui/Button'
@@ -32,6 +32,7 @@ import {
   formatDose,
   formatFactor,
 } from '@/lib/format'
+import { buildResultsExportPayload } from '@/lib/export'
 import {
   fromDosimeter,
   fromReader,
@@ -41,12 +42,6 @@ import {
   toDosimeter,
   toReader,
 } from '@/lib/backendClient'
-import {
-  backgroundFixtures,
-  doseHistoryFixtures,
-  dosimeterFixtures,
-  readerFixtures,
-} from '@/mocks/fixtures'
 import type { BackgroundRecord, DoseRecord, Dosimeter, Reader, ReadingStatus } from '@/types/ui'
 import {
   getBackgroundColumns,
@@ -82,14 +77,16 @@ export function ResultsPage() {
   const [sheet, setSheet] = useState<SheetState>({ mode: 'closed' })
   const [deleteTarget, setDeleteTarget] = useState<{ kind: 'dosimeter' | 'reader'; id: string } | null>(null)
 
-  const [doseRecords, setDoseRecords] = useState<DoseRecord[]>(doseHistoryFixtures)
-  const [backgroundRecords, setBackgroundRecords] = useState<BackgroundRecord[]>(backgroundFixtures)
-  const [dosimeters, setDosimeters] = useState<Dosimeter[]>(dosimeterFixtures)
-  const [readers, setReaders] = useState<Reader[]>(readerFixtures)
+  const [doseRecords, setDoseRecords] = useState<DoseRecord[]>([])
+  const [backgroundRecords, setBackgroundRecords] = useState<BackgroundRecord[]>([])
+  const [dosimeters, setDosimeters] = useState<Dosimeter[]>([])
+  const [readers, setReaders] = useState<Reader[]>([])
 
-  const empty = !backend && state.resultsVariant === 'empty'
+  const empty = false
   const temporal = dataset === 'readings' || dataset === 'background'
   const manageable = dataset === 'dosimeters' || dataset === 'readers'
+  // Cadastro de dosímetros e leitoras é administrativo; o backend também recusa operadores.
+  const editable = manageable && isAdmin(state)
 
   const rows = useMemo(() => {
     const term = search.trim().toLowerCase()
@@ -162,7 +159,7 @@ export function ResultsPage() {
     return () => {
       cancelled = true
     }
-  }, [backend, state.backendReady, state.backendMode, state.recentResults.length])
+  }, [backend, state.backendReady, state.recentResults.length])
 
   const quickOptions = temporal
     ? [
@@ -208,6 +205,19 @@ export function ResultsPage() {
     sheet.mode !== 'closed' && sheet.mode !== 'new' && dataset === 'readers'
       ? readers.find((row) => row.id === sheet.id) ?? null
       : null
+
+  const exportPayload = useMemo(() => {
+    if (dataset === 'readings') {
+      return buildResultsExportPayload(dataset, rows as DoseRecord[])
+    }
+    if (dataset === 'background') {
+      return buildResultsExportPayload(dataset, rows as BackgroundRecord[])
+    }
+    if (dataset === 'dosimeters') {
+      return buildResultsExportPayload(dataset, rows as Dosimeter[])
+    }
+    return buildResultsExportPayload(dataset, rows as Reader[])
+  }, [dataset, rows])
 
   function saveDosimeter(value: Dosimeter) {
     if (sheet.mode === 'new' && dosimeters.some((row) => row.id === value.id)) {
@@ -324,13 +334,15 @@ export function ResultsPage() {
   function exportDataset() {
     if (!backend) return
     void backend
-      .exportRecords(dataset)
-      .then((result) =>
+      .exportRecords(dataset, 'xlsx', exportPayload)
+      .then((result) => {
+        if (result.canceled) return
         toast.push({
-          title: `Exportado: ${result.path}`,
+          title: t.results.exported,
+          description: result.path,
           tone: 'success',
-        }),
-      )
+        })
+      })
       .catch((error: unknown) =>
         toast.push({
           title: error instanceof Error ? error.message : String(error),
@@ -417,7 +429,7 @@ export function ResultsPage() {
                 </Button>
               </span>
             </Tooltip>
-            {manageable ? (
+            {editable ? (
               <Button variant="primary" size="sm" onClick={() => setSheet({ mode: 'new' })}>
                 <Plus aria-hidden className="size-4" />
                 {dataset === 'dosimeters' ? t.results.newDosimeter : t.results.newReader}
@@ -517,7 +529,7 @@ export function ResultsPage() {
         }
         subtitle={manageable ? undefined : t.results.datasets[dataset]}
         footer={
-          sheet.mode === 'detail' && manageable ? (
+          sheet.mode === 'detail' && editable ? (
             <>
               <Button
                 variant="danger-ghost"
