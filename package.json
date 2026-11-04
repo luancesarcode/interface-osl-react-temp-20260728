@@ -41,5 +41,10 @@
     "react-dom": "^19.1.0",
     "react-router-dom": "^7.18.1",
     "tailwind-merge": "^3.6.0"
+  },
+  "allowScripts": {
+    "electron@35.7.5": true,
+    "esbuild@0.25.12": true,
+    "esbuild@0.27.7": true
   }
 }

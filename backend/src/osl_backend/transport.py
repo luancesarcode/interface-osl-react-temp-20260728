@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+import os
 import threading
 from typing import Callable
 
@@ -18,10 +19,22 @@ DataCallback = Callable[[bytes], None]
 DisconnectCallback = Callable[[str], None]
 
 
-def available_serial_ports() -> list[dict[str, object]]:
-    if list_ports is None:
-        return []
+def _extra_serial_ports() -> list[dict[str, object]]:
+    """Portas extras (ex.: pares virtuais do socat no Linux), que o pyserial
+    não detecta. Definidas em OSL_EXTRA_SERIAL_PORTS, separadas por os.pathsep."""
+    raw = os.environ.get("OSL_EXTRA_SERIAL_PORTS", "")
     return [
+        {"device": device, "description": "Porta virtual", "hwid": "virtual", "vid": None, "pid": None}
+        for device in raw.split(os.pathsep)
+        if device and os.path.exists(device)
+    ]
+
+
+def available_serial_ports() -> list[dict[str, object]]:
+    extras = _extra_serial_ports()
+    if list_ports is None:
+        return extras
+    return extras + [
         {
             "device": port.device,
             "description": port.description,

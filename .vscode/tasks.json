@@ -1,0 +1,56 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "osl: par serial virtual",
+      "type": "shell",
+      "command": "${workspaceFolder}/scripts/linux/serial-pair.sh",
+      "isBackground": true,
+      "problemMatcher": {
+        "owner": "osl",
+        "pattern": { "regexp": "^__never__$" },
+        "background": {
+          "activesBegin": true,
+          "beginsPattern": "Par serial virtual",
+          "endsPattern": "starting data transfer loop"
+        }
+      },
+      "presentation": { "panel": "dedicated", "reveal": "silent" }
+    },
+    {
+      "label": "osl: vite dev",
+      "type": "shell",
+      "command": "npm run dev:renderer",
+      "isBackground": true,
+      "problemMatcher": {
+        "owner": "vite",
+        "pattern": { "regexp": "^__never__$" },
+        "background": {
+          "activesBegin": true,
+          "beginsPattern": "VITE",
+          "endsPattern": "Local:"
+        }
+      },
+      "presentation": { "panel": "dedicated", "reveal": "silent" }
+    },
+    {
+      "label": "osl: build electron (sourcemap)",
+      "type": "shell",
+      "command": "npx tsup src/main/index.ts src/preload/index.ts --out-dir dist-electron --format cjs --external electron --sourcemap",
+      "problemMatcher": []
+    },
+    {
+      "label": "osl: preparar app",
+      "dependsOn": ["osl: par serial virtual", "osl: vite dev", "osl: build electron (sourcemap)"],
+      "problemMatcher": []
+    },
+    {
+      "label": "osl: testes (lint + backend + simulador)",
+      "type": "shell",
+      "command": "npm test",
+      "options": { "env": { "PATH": "${workspaceFolder}/.venv/bin:${env:PATH}" } },
+      "group": { "kind": "test", "isDefault": true },
+      "problemMatcher": ["$tsc"]
+    }
+  ]
+}
