@@ -12,6 +12,7 @@ import {
   getActiveLanguage,
   persistLanguage,
   setActiveLanguage,
+  t,
 } from '@/content/i18n'
 import type {
   ConsoleLine,
@@ -393,7 +394,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     if (!backend) {
       rawDispatch({
         type: 'BACKEND_ERROR',
-        message: 'Backend do equipamento indisponível. Abra o aplicativo pelo Electron.',
+        message: `${t.common.backendUnavailable} ${t.common.openInElectron}`,
       })
       return
     }

@@ -181,6 +181,7 @@ export const ptBR = {
     secondsUnit: 's',
   },
   results: {
+    datasetLabel: 'Conjunto de dados',
     title: 'Resultados',
     subtitle: 'Histórico de doses, background, dosímetros e leitoras',
     datasets: {
@@ -398,30 +399,27 @@ export const ptBR = {
     crashTitle: 'Algo deu errado na interface',
     crashMessage: 'A tela encontrou um erro inesperado. Recarregue para continuar; as leituras já salvas não são afetadas.',
     reload: 'Recarregar',
-    title: 'Entrar no OSLMeter',
-    subtitle: 'Use sua conta local ou o e-mail da plataforma RAD.',
-    identifier: 'Usuário ou e-mail RAD',
-    identifierHint:
-      'Contas RAD precisam de internet no primeiro acesso; depois funcionam offline por 7 dias.',
+    title: 'Entrar',
+    identifier: 'Usuário ou e-mail',
     password: 'Senha',
     enter: 'Entrar',
     identifierRequired: 'Informe o usuário ou e-mail',
     passwordRequired: 'Informe a senha',
     checking: 'Verificando sessão…',
-    mfaTitle: 'Autenticação em duas etapas',
-    mfaSubtitle:
-      'Digite o código de 6 dígitos do aplicativo autenticador ou um código de recuperação.',
+    mfaTitle: 'Verificação em duas etapas',
+    mfaSubtitle: 'Código do autenticador ou de recuperação.',
     mfaCode: 'Código',
     mfaRequired: 'Informe o código',
     verify: 'Confirmar',
     back: 'Voltar',
-    changeTitle: 'Defina uma nova senha',
-    changeSubtitle: 'Sua senha é temporária. Crie uma senha pessoal para continuar.',
+    changeTitle: 'Nova senha',
+    changeSubtitle: 'Crie uma senha pessoal para continuar.',
     currentPassword: 'Senha atual',
     newPassword: 'Nova senha',
     confirmPassword: 'Confirme a nova senha',
     passwordRule: 'De 8 a 128 caracteres, com letras e números.',
     mismatch: 'As senhas não conferem',
+    otherAccount: 'Entrar com outra conta',
     save: 'Salvar senha',
     sessionExpired: 'Sua sessão expirou por inatividade. Entre novamente.',
     accountDisabled: 'Sua conta foi desativada nesta estação.',
@@ -464,7 +462,6 @@ export const ptBR = {
     restricted: 'Acesso restrito a administradores',
     restrictedDescription: 'Esta área exige uma conta com perfil de administrador.',
     switchUser: 'Entrar com outra conta',
-    footer: 'RADinstruments · OSLMeter3001A',
   },
   account: {
     retryFailed: 'Tentar enviar novamente as leituras com erro',
@@ -556,12 +553,11 @@ export const ptBR = {
   },
   language: {
     label: 'Idioma',
-    portuguese: 'Português',
-    english: 'Inglês',
-    spanish: 'Espanhol',
   },
   common: {
     close: 'Fechar',
+    backendUnavailable: 'Backend do equipamento indisponível.',
+    openInElectron: 'Abra o aplicativo pelo Electron.',
   },
 } as const
 

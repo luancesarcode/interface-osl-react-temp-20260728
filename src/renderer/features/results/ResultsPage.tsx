@@ -358,7 +358,7 @@ export function ResultsPage() {
         subtitle={t.results.subtitle}
         actions={
           <SegmentedControl<DatasetKey>
-            label="Conjunto de dados"
+            label={t.results.datasetLabel}
             value={dataset}
             onChange={changeDataset}
             options={[

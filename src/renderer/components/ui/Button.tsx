@@ -12,14 +12,15 @@ export interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
 }
 
 const variantClasses: Record<ButtonVariant, string> = {
+  // Desabilitado em cinza neutro: tons pastel pareciam ativos e tinham pouco contraste.
   primary:
-    'bg-accent-strong text-white hover:brightness-110 active:brightness-95 disabled:opacity-45',
+    'bg-accent-strong text-white hover:brightness-110 active:brightness-95 disabled:bg-ink/10 disabled:text-ink-muted disabled:hover:brightness-100',
   secondary:
     'bg-solid text-ink hairline hover:bg-solid-subtle active:bg-solid-subtle/70 disabled:opacity-50',
   ghost:
     'text-ink hover:bg-ink/8 active:bg-ink/12 disabled:opacity-50',
   danger:
-    'bg-danger-strong text-white hover:brightness-110 active:brightness-95 disabled:opacity-45',
+    'bg-danger-strong text-white hover:brightness-110 active:brightness-95 disabled:bg-ink/10 disabled:text-ink-muted disabled:hover:brightness-100',
   'danger-ghost':
     'text-danger hover:bg-danger-soft active:bg-danger-soft/70 disabled:opacity-50',
 }

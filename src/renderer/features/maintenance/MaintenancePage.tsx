@@ -112,7 +112,7 @@ export function MaintenancePage() {
       })
       return
     }
-    pushLine('error', 'Backend do equipamento indisponível.')
+    pushLine('error', t.common.backendUnavailable)
   }
 
   function startProcess() {

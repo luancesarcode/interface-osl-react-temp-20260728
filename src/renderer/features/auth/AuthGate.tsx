@@ -1,5 +1,4 @@
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
-import { KeyRound, LogIn, LogOut, ShieldCheck } from 'lucide-react'
 import { useAppDispatch, useAppState } from '@/app/store'
 import { TitleBar } from '@/components/layout/TitleBar'
 import { Button } from '@/components/ui/Button'
@@ -50,28 +49,24 @@ export function AuthGate({ children }: { children: ReactNode }) {
 }
 
 function AuthCard({
-  icon,
   title,
   subtitle,
   children,
 }: {
-  icon: ReactNode
   title: string
-  subtitle: string
+  subtitle?: string
   children: ReactNode
 }) {
   return (
-    <GlassStrongSurface className="flex w-full max-w-[420px] flex-col gap-6 rounded-3xl p-8">
-      <div className="flex flex-col items-center gap-4 text-center">
-        <img src="./imagens/OSLmeter_300x116.png" alt="OSLMeter" className="h-14 w-auto" />
-        <div className="flex items-center gap-2 text-accent-strong [&_svg]:size-5">{icon}</div>
+    <GlassStrongSurface className="flex w-full max-w-[380px] flex-col gap-6 rounded-3xl p-8">
+      <div className="flex flex-col items-center gap-5 text-center">
+        <img src="./imagens/OSLmeter_300x116.png" alt="OSLMeter" className="h-12 w-auto" />
         <div>
-          <h1 className="text-xl font-bold tracking-tight text-ink">{title}</h1>
-          <p className="mt-1 text-sm text-ink-muted">{subtitle}</p>
+          <h1 className="text-lg font-semibold tracking-tight text-ink">{title}</h1>
+          {subtitle ? <p className="mt-1 text-sm text-ink-muted">{subtitle}</p> : null}
         </div>
       </div>
       {children}
-      <p className="text-center text-[11px] text-ink-muted">{t.auth.footer}</p>
     </GlassStrongSurface>
   )
 }
@@ -173,7 +168,7 @@ function LoginCard() {
 
   if (step === 'mfa') {
     return (
-      <AuthCard icon={<ShieldCheck aria-hidden />} title={t.auth.mfaTitle} subtitle={t.auth.mfaSubtitle}>
+      <AuthCard title={t.auth.mfaTitle} subtitle={t.auth.mfaSubtitle}>
         <form className="flex flex-col gap-4" onSubmit={submitCode} noValidate>
           <TextField
             ref={codeRef}
@@ -208,7 +203,7 @@ function LoginCard() {
   }
 
   return (
-    <AuthCard icon={<LogIn aria-hidden />} title={t.auth.title} subtitle={t.auth.subtitle}>
+    <AuthCard title={t.auth.title}>
       <form className="flex flex-col gap-4" onSubmit={submitCredentials} noValidate>
         <TextField
           label={t.auth.identifier}
@@ -216,7 +211,6 @@ function LoginCard() {
           value={identifier}
           onChange={(event) => setIdentifier(event.target.value)}
           error={missing.identifier ? t.auth.identifierRequired : undefined}
-          hint={t.auth.identifierHint}
           autoComplete="username"
           autoFocus
         />
@@ -274,7 +268,7 @@ function ChangePasswordCard() {
   }
 
   return (
-    <AuthCard icon={<KeyRound aria-hidden />} title={t.auth.changeTitle} subtitle={t.auth.changeSubtitle}>
+    <AuthCard title={t.auth.changeTitle} subtitle={t.auth.changeSubtitle}>
       <form className="flex flex-col gap-4" onSubmit={submit} noValidate>
         <PasswordField
           label={t.auth.currentPassword}
@@ -301,15 +295,16 @@ function ChangePasswordCard() {
           autoComplete="new-password"
         />
         <FormError error={error} />
-        <div className="flex gap-2">
-          <Button type="button" variant="ghost" onClick={() => dispatch({ type: 'LOGOUT' })}>
-            <LogOut aria-hidden className="size-4" />
-            {t.nav.logout}
-          </Button>
-          <Button type="submit" variant="primary" className="flex-1" loading={busy}>
-            {t.auth.save}
-          </Button>
-        </div>
+        <Button type="submit" variant="primary" size="lg" loading={busy}>
+          {t.auth.save}
+        </Button>
+        <button
+          type="button"
+          onClick={() => dispatch({ type: 'LOGOUT' })}
+          className="self-center rounded-md px-2 py-1 text-sm text-ink-muted transition-colors hover:text-ink focus-visible:outline-2 focus-visible:outline-accent-strong"
+        >
+          {t.auth.otherAccount}
+        </button>
       </form>
     </AuthCard>
   )

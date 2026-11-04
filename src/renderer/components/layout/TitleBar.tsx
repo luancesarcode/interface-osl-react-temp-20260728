@@ -13,10 +13,11 @@ function LanguageSelector() {
   const containerRef = useRef<HTMLDivElement>(null)
   const triggerRef = useRef<HTMLButtonElement>(null)
   const optionRefs = useRef<(HTMLButtonElement | null)[]>([])
-  const languages: Array<{ value: Language; code: string; label: string }> = [
-    { value: 'pt-BR', code: 'PT', label: t.language.portuguese },
-    { value: 'en-US', code: 'EN', label: t.language.english },
-    { value: 'es-ES', code: 'ES', label: t.language.spanish },
+  // Nomes no próprio idioma (endônimos): quem não lê o idioma atual ainda reconhece o seu.
+  const languages: Array<{ value: Language; label: string; region: string }> = [
+    { value: 'pt-BR', label: 'Português', region: 'Brasil' },
+    { value: 'en-US', label: 'English', region: 'United States' },
+    { value: 'es-ES', label: 'Español', region: 'España' },
   ]
   const selected = languages.find((item) => item.value === language) ?? languages[0]
 
@@ -84,7 +85,7 @@ function LanguageSelector() {
           }
         }}
         className={cn(
-          'flex h-8 min-w-[116px] items-center gap-2 rounded-lg border px-2.5 text-xs font-medium',
+          'flex h-8 min-w-[132px] items-center gap-2 rounded-lg border px-2.5 text-xs font-medium',
           'transition-[background-color,border-color,color,box-shadow] duration-150',
           'border-stroke-subtle bg-solid/70 text-ink hover:border-ink/20 hover:bg-solid',
           'focus-visible:border-accent focus-visible:ring-2 focus-visible:ring-accent/20 focus-visible:outline-none',
@@ -93,6 +94,7 @@ function LanguageSelector() {
       >
         <Globe2 className="size-3.5 shrink-0 text-accent-strong" aria-hidden />
         <span className="min-w-0 flex-1 truncate text-left">{selected.label}</span>
+        <span className="font-mono text-[10px] text-ink-muted">{selected.value}</span>
         <ChevronDown
           className={cn(
             'size-3.5 shrink-0 text-ink-muted transition-transform duration-150',
@@ -107,7 +109,7 @@ function LanguageSelector() {
           id={menuId}
           role="listbox"
           aria-label={t.language.label}
-          className="surface-glass-strong absolute top-[calc(100%+6px)] right-0 z-50 w-44 animate-rise rounded-xl border border-stroke-subtle p-1.5 shadow-(--shadow-overlay)"
+          className="surface-glass-strong absolute top-[calc(100%+6px)] right-0 z-50 w-56 animate-rise overflow-hidden rounded-xl border border-stroke-subtle py-1 shadow-(--shadow-overlay)"
         >
           {languages.map((item, index) => {
             const isSelected = item.value === language
@@ -123,25 +125,30 @@ function LanguageSelector() {
                 onClick={() => selectLanguage(item.value)}
                 onKeyDown={(event) => handleOptionKeyDown(event, index)}
                 className={cn(
-                  'flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs',
+                  'relative flex w-full items-center gap-3 px-4 py-2.5 text-left',
                   'transition-colors duration-100 focus-visible:outline-none',
+                  'before:absolute before:inset-y-1.5 before:left-0 before:w-[3px] before:rounded-r-full',
                   isSelected
-                    ? 'bg-accent-soft font-semibold text-accent-strong'
-                    : 'text-ink hover:bg-ink/7 focus-visible:bg-ink/7',
+                    ? 'bg-accent-soft before:bg-accent-strong'
+                    : 'hover:bg-ink/6 focus-visible:bg-ink/6',
                 )}
               >
-                <span
-                  className={cn(
-                    'flex h-5 min-w-7 items-center justify-center rounded-md text-[10px] font-bold tracking-wide',
-                    isSelected ? 'bg-accent-strong text-white' : 'bg-solid-subtle text-ink-muted',
-                  )}
-                  aria-hidden
-                >
-                  {item.code}
+                <span className="flex min-w-0 flex-1 flex-col">
+                  <span
+                    lang={item.value}
+                    className={cn(
+                      'truncate text-sm font-semibold',
+                      isSelected ? 'text-accent-strong' : 'text-ink',
+                    )}
+                  >
+                    {item.label}
+                  </span>
+                  <span className="truncate font-mono text-[11px] text-ink-muted">
+                    {item.region} · {item.value}
+                  </span>
                 </span>
-                <span className="min-w-0 flex-1 truncate">{item.label}</span>
                 <Check
-                  className={cn('size-3.5 shrink-0', !isSelected && 'invisible')}
+                  className={cn('size-4 shrink-0 text-accent-strong', !isSelected && 'invisible')}
                   aria-hidden
                 />
               </button>

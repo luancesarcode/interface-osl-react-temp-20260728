@@ -5,20 +5,21 @@
 :root {
   color-scheme: light;
 
-  --canvas: #e9eef6;
-  --glass: #f7f9fc;
+  /* Fundo acinzentado + superfícies brancas com borda e sombra visíveis */
+  --canvas: #e4e9f0;
+  --glass: #ffffff;
   --glass-strong: #ffffff;
   --solid: #ffffff;
-  --solid-subtle: #f2f5f9;
-  --stroke: rgb(255 255 255 / 78%);
-  --stroke-subtle: rgb(31 41 55 / 12%);
-  --text: #152033;
-  --text-muted: #55637a;
+  --solid-subtle: #f0f3f8;
+  --stroke: rgb(15 23 42 / 10%);
+  --stroke-subtle: rgb(15 23 42 / 14%);
+  --text: #0d1726;
+  --text-muted: #46546a;
 
   --accent: #0a84ff;
-  --accent-strong: #005fce;
+  --accent-strong: #0058c2;
   --accent-contrast: #ffffff;
-  --accent-soft: rgb(10 132 255 / 12%);
+  --accent-soft: rgb(10 100 230 / 13%);
 
   --success: #177245;
   --success-strong: #1f9d61;
@@ -33,9 +34,9 @@
   --info-strong: #168aad;
   --info-soft: rgb(22 138 173 / 13%);
 
-  --shadow-glass: none;
-  --shadow-lift: none;
-  --shadow-overlay: none;
+  --shadow-glass: 0 1px 2px rgb(15 23 42 / 5%), 0 8px 24px -12px rgb(15 23 42 / 14%);
+  --shadow-lift: 0 1px 2px rgb(15 23 42 / 6%);
+  --shadow-overlay: 0 2px 6px rgb(15 23 42 / 6%), 0 20px 48px -16px rgb(15 23 42 / 24%);
 
   --focus-ring: rgb(10 132 255 / 55%);
 
